@@ -60,7 +60,26 @@ fi
 # exit 0 silently ("deployed but not running", thread #13 root cause #3).
 find "$(dirname "$LOCK")" -maxdepth 1 -name "$(basename "$LOCK")" -type d \
      -mmin +90 -exec rm -rf {} + 2>/dev/null       # stale lock from hard kill
-mkdir "$LOCK" 2>/dev/null || { echo "another watcher instance holds the lock (single-flight)."; exit 0; }
+if ! mkdir "$LOCK" 2>/dev/null; then
+  # v2.3.1 (2026-12-03, user-approved fix): holder-liveness check. A DEAD
+  # holder's lock used to block every restart until (a) the 90-min stale
+  # sweep AND (b) some later start attempt both happened; when nothing
+  # re-attempts (all driver waves expired), the watcher stays dead for days
+  # behind a frozen lock (observed 2026-11-29 → 12-03, lock mtime frozen,
+  # zero start attempts in between). Reclaim instantly when the recorded
+  # holder pid is gone or was never recorded; only a LIVE holder keeps
+  # single-flight. pid reuse (dead pid recycled) conservatively keeps the
+  # lock and falls back to the 90-min sweep above.
+  held_pid="$(cat "$LOCK/pid" 2>/dev/null)"
+  if [ -n "$held_pid" ] && kill -0 "$held_pid" 2>/dev/null; then
+    echo "another watcher instance holds the lock (single-flight, holder pid $held_pid alive)."
+    exit 0
+  fi
+  echo "reclaiming stale lock: holder pid '${held_pid:-<none recorded>}' not alive (hard kill w/o cleanup)."
+  rm -rf "$LOCK"
+  mkdir "$LOCK" 2>/dev/null || { echo "lock reclaim raced with another starter; exiting."; exit 0; }
+fi
+echo $$ > "$LOCK/pid" 2>/dev/null || true
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 
 # v2.9.2 (#493 §2a/#47 ③): 启动即写 0 —— 闸门文件的存在性本身即有意义
