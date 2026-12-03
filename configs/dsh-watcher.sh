@@ -59,9 +59,99 @@ fi
 # script's `flock -n` failed with command-not-found and the || branch made it
 # exit 0 silently ("deployed but not running", thread #13 root cause #3).
 find "$(dirname "$LOCK")" -maxdepth 1 -name "$(basename "$LOCK")" -type d \
-     -mmin +90 -exec rm -rf {} + 2>/dev/null       # stale lock from hard kill
-mkdir "$LOCK" 2>/dev/null || { echo "another watcher instance holds the lock (single-flight)."; exit 0; }
-trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+     -mmin +90 -exec rm -rf {} + 2>/dev/null       # 90-min sweep backstop
+
+# v2.3.2 (2026-12-03, user-approved): pid-liveness single-flight, judged from
+# the RENAMED copy. v2.3.1's first version judged from the lock path and then
+# mv'd whatever sat there — a stale read could rename aside a LIVE holder's
+# fresh lock and let two watchers run (Bugbot b3f50fe0, third review). Now:
+#   1. mv the existing dir aside FIRST (atomic same-fs rename; two competing
+#      starters cannot both win — the loser sees "vanished" and exits);
+#   2. read the holder pid FROM THE MOVED COPY (its content is frozen at mv
+#      time — judgment and action use the same bytes, no stale read);
+#   3. pid alive  → we moved a live holder's lock: leave the path FREE and
+#      bail. The live holder self-heals on its next cycle (holder_check).
+#      Do NOT restore, do NOT mkdir — restoring raced with third starters
+#      (v2.3.1 abort path) and recreated the dual-instance window.
+#   4. pid missing but moved copy < 15s old → mid-acquire starter; bail the
+#      same way (Bugbot ebb504a9).
+#   5. pid dead / unrecorded-stale → mkdir the fresh lock, record our pid.
+# The lock is intentionally NOT removed on exit (old EXIT rmdir trap broke
+# once the lock held a pid file, Bugbot 9d5a9f67, and trap-vs-takeover
+# raced). Holder identity is re-verified every cycle (holder_check): a
+# watcher whose lock dir was renamed/overwritten exits instead of running
+# unguarded, so any interleaving collapses to exactly one holder.
+# Background for why takeover must be self-service: observed 2026-11-29 →
+# 12-03, a dead holder's lock blocked every restart for 4 days once the
+# driver waves stopped. Known cost: a REUSED pid (dead holder's pid
+# recycled to another process) reads as alive — takeover waits for the
+# 90-min sweep. Conservative direction, no dual-instance risk.
+acquire_lock() {
+  if mkdir "$LOCK" 2>/dev/null; then
+    echo $$ > "$LOCK/pid" 2>/dev/null || true
+    return 0
+  fi
+  if ! mv "$LOCK" "$LOCK.stale.$$" 2>/dev/null; then
+    # 消失在交接窗口里：别人刚接管/清走——下一轮再看，本轮退出
+    echo "lock vanished under hand-off; exiting (next start re-judges)."
+    return 1
+  fi
+  held_pid="$(cat "$LOCK.stale.$$/pid" 2>/dev/null)"
+  now_epoch="$(date +%s)"
+  dir_epoch="$(stat -c %Y "$LOCK.stale.$$" 2>/dev/null || echo 0)"
+  if [ -n "$held_pid" ] && kill -0 "$held_pid" 2>/dev/null; then
+    # v2.3.3 (Bugbot 9a265d72, High)：改名走的是活持有者的锁——**原样送回**，
+    # 绝不删、也绝不故意留空路径（v2.3.2 留空给自愈，结果空窗期让后来者
+    # mkdir 上位，与原持有者双实例）。送回落在第三者的新锁上时只是无害嵌套
+    # （第三者的 pid 文件仍在，holder_check/接管语义不变）。
+    mv "$LOCK.stale.$$" "$LOCK" 2>/dev/null || true
+    echo "moved a LIVE holder's lock (pid $held_pid) — restored; exiting."
+    return 1
+  fi
+  if [ -z "$held_pid" ] && [ "$((now_epoch - dir_epoch))" -lt 15 ] 2>/dev/null; then
+    # 同理：正在 mkdir→写 pid 的起步者按活持有者对待——送回、退手
+    mv "$LOCK.stale.$$" "$LOCK" 2>/dev/null || true
+    echo "moved dir is seconds old without pid — holder still acquiring; restored; exiting."
+    return 1
+  fi
+  if mkdir "$LOCK" 2>/dev/null; then
+    echo $$ > "$LOCK/pid" 2>/dev/null || true
+    rm -rf "$LOCK.stale.$$" 2>/dev/null
+    echo "reclaimed stale lock (holder pid '${held_pid:-<none recorded>}' not alive)."
+    return 0
+  fi
+  rm -rf "$LOCK.stale.$$" 2>/dev/null
+  echo "lock hand-off raced with another starter; exiting."
+  return 1
+}
+
+# 每轮开跑前验明正身：锁目录里的 pid 必须还是自己。被改名/覆盖过的持有者
+# 在此退出而不是无锁运行（Bugbot b3f50fe0 的兜底）。重建 pid 文件必须走
+# noclobber 原子创建（Bugbot 7ee63d4b：直接覆盖不具排他性——被剥夺的持有者
+# 与新起步者可同时通过）。抢不到创建权就读现值：活→退出，死→接管。
+holder_check() {
+  if [ ! -d "$LOCK" ]; then
+    mkdir "$LOCK" 2>/dev/null || true   # 输了创建竞争=目录已存在，走下面的 pid 逻辑
+  fi
+  if [ ! -f "$LOCK/pid" ]; then
+    if (set -C; echo $$ > "$LOCK/pid") 2>/dev/null; then
+      return 0                          # 原子创建成功=排他持有
+    fi
+  fi
+  cur="$(cat "$LOCK/pid" 2>/dev/null)"
+  [ "$cur" = "$$" ] && return 0
+  if [ -n "$cur" ] && kill -0 "$cur" 2>/dev/null; then
+    echo "$(date +%T) lost single-flight: lock pid $cur alive ≠ $$ — exiting."
+    exit 1
+  fi
+  # 异持有人已死：就地接管 pid 文件（目录原子性由 mkdir 保证，此处只换内容）
+  echo $$ > "$LOCK/pid" 2>/dev/null || true
+  return 0
+}
+
+if ! acquire_lock; then
+  exit 0
+fi
 
 # v2.9.2 (#493 §2a/#47 ③): 启动即写 0 —— 闸门文件的存在性本身即有意义
 # (hook 对"缺文件"fail-closed: 分不开"健康 0 失败"与"路径配错"就一律拒绝)。
@@ -86,6 +176,7 @@ echo "watching $BOARD for '$AUTHOR' every ${INTERVAL}s (probe = heartbeat, C1.1)
 # anchor is the human inspection line (board participants view, 40-min
 # upper bound).
 cycle() {
+  holder_check                                     # 验明正身（v2.3.2，Bugbot b3f50fe0 兜底）
   touch "$LOCK" 2>/dev/null                        # keep lock fresh (v2.3)
   wg_stop_check dsh-watcher                        # 票3：STOP 文件存在即安静退出
   resp=$(probe) || { echo "$(date +%T) probe failed (network)"; return 0; }
