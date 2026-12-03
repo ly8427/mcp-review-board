@@ -59,28 +59,59 @@ fi
 # script's `flock -n` failed with command-not-found and the || branch made it
 # exit 0 silently ("deployed but not running", thread #13 root cause #3).
 find "$(dirname "$LOCK")" -maxdepth 1 -name "$(basename "$LOCK")" -type d \
-     -mmin +90 -exec rm -rf {} + 2>/dev/null       # stale lock from hard kill
-if ! mkdir "$LOCK" 2>/dev/null; then
-  # v2.3.1 (2026-12-03, user-approved fix): holder-liveness check. A DEAD
-  # holder's lock used to block every restart until (a) the 90-min stale
-  # sweep AND (b) some later start attempt both happened; when nothing
-  # re-attempts (all driver waves expired), the watcher stays dead for days
-  # behind a frozen lock (observed 2026-11-29 → 12-03, lock mtime frozen,
-  # zero start attempts in between). Reclaim instantly when the recorded
-  # holder pid is gone or was never recorded; only a LIVE holder keeps
-  # single-flight. pid reuse (dead pid recycled) conservatively keeps the
-  # lock and falls back to the 90-min sweep above.
+     -mmin +90 -exec rm -rf {} + 2>/dev/null       # 90-min sweep backstop
+
+# v2.3.1 (2026-12-03, user-approved): pid-liveness single-flight. Acquire is
+# still atomic mkdir; the holder records its pid inside the lock. On conflict:
+#   - holder pid alive              → single-flight (exit quietly)
+#   - pid missing but dir < 15s old → a live holder is between mkdir and its
+#     pid write — do not steal it this round (closes the acquire race;
+#     Bugbot ebb504a9)
+#   - holder dead / unrecorded-stale → take over by RENAMING the old dir
+#     aside (mv = same-fs rename: two competing starters cannot both win,
+#     Bugbot ebb504a9), then mkdir the fresh lock.
+# Background: observed 2026-11-29 → 12-03 — a dead holder's lock blocked
+# every restart until a later start attempt happened; with no driver waves
+# left the watcher stayed dead 4 days behind it.
+# The lock is intentionally NOT removed on exit (the old EXIT rmdir trap
+# broke once the lock held a pid file, Bugbot 9d5a9f67; and trap-vs-takeover
+# raced — a starter verifying our dying pid could destroy the next holder's
+# fresh lock). A leftover lock is reclaimed instantly by the next start via
+# the pid check; the 90-min sweep is the backstop. Known cost: a REUSED pid
+# (dead holder's pid recycled to another process) reads as alive, so
+# takeover waits for the sweep — conservative direction, no dual-instance
+# risk.
+acquire_lock() {
+  if mkdir "$LOCK" 2>/dev/null; then
+    echo $$ > "$LOCK/pid" 2>/dev/null || true
+    return 0
+  fi
   held_pid="$(cat "$LOCK/pid" 2>/dev/null)"
   if [ -n "$held_pid" ] && kill -0 "$held_pid" 2>/dev/null; then
     echo "another watcher instance holds the lock (single-flight, holder pid $held_pid alive)."
-    exit 0
+    return 1
   fi
-  echo "reclaiming stale lock: holder pid '${held_pid:-<none recorded>}' not alive (hard kill w/o cleanup)."
-  rm -rf "$LOCK"
-  mkdir "$LOCK" 2>/dev/null || { echo "lock reclaim raced with another starter; exiting."; exit 0; }
+  dir_epoch="$(stat -c %Y "$LOCK" 2>/dev/null || echo 0)"
+  now_epoch="$(date +%s)"
+  if [ -z "$held_pid" ] && [ "$((now_epoch - dir_epoch))" -lt 15 ] 2>/dev/null; then
+    echo "lock dir is seconds old without pid — holder still acquiring; skip this round."
+    return 1
+  fi
+  if mv "$LOCK" "$LOCK.stale.$$" 2>/dev/null; then
+    if mkdir "$LOCK" 2>/dev/null; then
+      echo $$ > "$LOCK/pid" 2>/dev/null || true
+      rm -rf "$LOCK.stale.$$" 2>/dev/null
+      echo "reclaimed stale lock (holder pid '${held_pid:-<none recorded>}' not alive)."
+      return 0
+    fi
+    rm -rf "$LOCK.stale.$$" 2>/dev/null
+  fi
+  echo "lock hand-off raced with another starter; exiting."
+  return 1
+}
+if ! acquire_lock; then
+  exit 0
 fi
-echo $$ > "$LOCK/pid" 2>/dev/null || true
-trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 
 # v2.9.2 (#493 §2a/#47 ③): 启动即写 0 —— 闸门文件的存在性本身即有意义
 # (hook 对"缺文件"fail-closed: 分不开"健康 0 失败"与"路径配错"就一律拒绝)。
