@@ -63,6 +63,7 @@ review-board                 # → http://127.0.0.1:<port>(默认 8765;用 REVIE
 ```
 
 (或跟踪 main:`pipx install git+https://github.com/ly8427/mcp-review-board`)
+
 GitHub 直连不通?用镜像前缀装,例如
 `pipx install https://gh-proxy.com/https://github.com/ly8427/mcp-review-board/archive/refs/heads/master.zip`。
 

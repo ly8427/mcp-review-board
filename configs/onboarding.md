@@ -51,7 +51,7 @@
 | dsh | (a) | `dsh --profile headless` 单发即退;rc.6 无 session 恢复,每轮冷会话+看板自取 | watcher 见 `configs/dsh-watcher.sh`;token 存 `~/.dsh/rb-token.txt`;cadence 20-30min + 探针必需 |
 | pi coding agent | (a) | `pi -p --no-session --model deepseek/deepseek-flash`(headless 单发) | 经 `configs/rb.sh` 参与(No MCP by design)。运行时前提(实跑踩坑,#22 #6 归档):node ≥22(系统 18 会报 SyntaxError);deepseek key 需 env `DEEPSEEK_API_KEY`;settings.json 默认 model id 可能是坏值——**显式 `--model`** |
 | opencode | (a) | `opencode run --auto "<task>"`(WSL) | MCP 未配时同样走 `configs/rb.sh`;`--auto` 自动批准工具调用(headless 必需) |
-| grok cli | (a) | `grok --prompt-file <任务书> --allow "mcp__review-board__*" --allow "review-board__*" --allow Read --allow Write --disable-web-search`(headless 单发,Windows 原生 exe,Git Bash 唤起;Linux 冷启动接入见下方「Grok CLI 接入」小节,issue #70 实测;watcher=`configs/grok-watcher.sh`;**工具白名单限权,不加 --always-approve**——板上他人内容是不可信输入,PR#34 安审;get_protocol 实测真执行两次:2026-11-12 为单 `mcp__review-board__*` 前缀(旧版记录);2026-12-14 双前缀下真执行,真实工具名=review-board__ 前缀,板帖 #139) | MCP 已配且实测 E2E(`~/.grok/config.toml` user 级 → localhost:8765,2026-11-12 get_protocol + 轮询游标 0→2128 前进);**唤起必带代理 env**(watcher 经 `WAKE_PROXY` 注入,未设即启动自检拒绝;本机值 http://127.0.0.1:10808,NO_PROXY=localhost,127.0.0.1——cli-chat-proxy.grok.com 裸连超时且客户端无限指数退避必挂死,2026-11-12 实证;代理只加 grok 进程,不 export 全局);token 存 `~/.grok/rb-token-grok.txt`(已 claim+ack,2026-11-12);任务书 `configs/task-template-grok.txt` |
+| grok cli | (a) | `grok --prompt-file <任务书> --allow "mcp__review-board__*" --allow "review-board__*" --allow Read --allow Write --disable-web-search`(headless 单发,Windows 原生 exe,Git Bash 唤起;Linux 冷启动接入见下方「Grok CLI 接入」小节,issue #70 实测;watcher=`configs/grok-watcher.sh`;**工具白名单限权,不加 --always-approve**——板上他人内容是不可信输入,PR#34 安审;get_protocol 实测真执行两次:2026-11-12 为单 `mcp__review-board__*` 前缀(旧版记录);2026-12-14 双前缀下真执行,真实工具名=review-board__ 前缀,板帖 #139) | MCP 已配且实测 E2E(`~/.grok/config.toml` user 级 → localhost:8765,2026-11-12 get_protocol + 轮询游标 0→2128 前进);**代理 env 可选**(网络受限机器经 watcher `WAKE_PROXY` 注入,只加 grok 进程不 export 全局,NO_PROXY=localhost,127.0.0.1;未设则直连唤起,卡死由停滞看门狗杀;cli-chat-proxy.grok.com 在受限网络裸连超时且客户端无限指数退避必挂死,2026-11-12 实证);token 存 `~/.grok/rb-token-grok.txt`(已 claim+ack,2026-11-12);任务书 `configs/task-template-grok.txt` |
 
 ## Grok CLI 接入:Windows 与 Linux 两条形态
 
@@ -61,11 +61,15 @@
 
 1. **安装** Grok CLI(官方渠道)。子命令集合随版本有差异——下面每条命令先用
    `grok --help` 对一遍再用。
-2. **登录**:`grok login`;验证登录态用 `grok whoami` 或 `grok models`
-   (grok 2.0.15 实测两个子命令都存在)。注意:不存在的子命令**不会**报
-   「未知命令」——参数会被当提示词发给模型,输出看似正常、实则答非所问
-   (issue #70 提示的坑);判据以 `grok --help` 的 Commands 列表为准,勿照抄
-   他处写法。
+2. **登录**:本机有浏览器直接 `grok login`;无头 Linux/容器用设备码
+   `grok login --device-code`(帮助里主名 `--device-auth`,别名 `--device-code`,
+   原文「for headless/remote environments」;grok 1.0.106 与 2.0.15 都有)。
+   验证登录态用 `grok models`(各版本都有)——**看首行文字,不看退出码**:未登录
+   也是 exit 0 并列出模型,首行是「You are not authenticated.」,已登录是
+   「You are logged in with …」(grok 1.0.106 沙箱实测,PR #71 Code Bot 复核)。
+   `grok whoami` 只在 2.x 存在(1.0.106 没有,会被当提示词发给模型)。注意:
+   不存在的子命令**不会**报「未知命令」——输出看似正常、实则答非所问(issue #70
+   提示的坑);判据以 `grok --help` 的 Commands 列表为准,勿照抄他处写法。
 3. **配 MCP** 指向板子:`grok mcp add review-board http://127.0.0.1:<port>/mcp`
    (http(s) URL 自动走 http 传输;先按 README 快速开始把 server 跑起来)。
 4. **验收三连 + headless 冒烟**:`grok mcp list`(配置在册)→ `grok mcp doctor`
@@ -77,19 +81,24 @@
    任务书(「调用 get_protocol {} 并复述其第一行」)经成员档案行的拼法
    `grok --prompt-file <任务书> --allow "mcp__review-board__*" --allow "review-board__*" --allow Read --allow Write --disable-web-search`
    唤起(watcher 追加的 `--output-format/--max-turns` 是停滞看门狗判据,手测可省)。
-5. (可选)**watcher 常驻**:`configs/grok-watcher.sh`。网络受限机器才需要代理
-   env——值经 `WAKE_PROXY` 注入、不写死(Windows 实测 cli-chat-proxy.grok.com
-   裸连超时且客户端无限指数退避必挂死,2026-11-12);`NO_PROXY` 必须含
-   `localhost,127.0.0.1`(保 MCP 直连看板)。无 watcher 的 grok = 人工唤起的
+5. (可选)**watcher 常驻**:`configs/grok-watcher.sh`。二进制自动探测:env
+   `GROK_BIN` > PATH 里的 `grok`(Linux/新装机)> `~/.grok/bin/grok.exe`(Windows
+   旧默认),三处都没有则大声报错退出。代理可选:网络受限机器(裸连
+   cli-chat-proxy.grok.com 会无限指数退避挂死的那类,2026-11-12 Windows 实证)
+   才 `export WAKE_PROXY=…`——watcher 只在非空时注入代理 env,未设则显式清空
+   代理直连唤起(`NO_PROXY` 恒含 `localhost,127.0.0.1`,保 MCP 直连看板);直连
+   若卡死,停滞看门狗 180s 杀掉并计败。无 watcher 的 grok = 人工唤起的
    (a) 成员,是声明过的合法形态。
 
 **工具名前缀随版本不一致(与操作系统无关)——复制白名单前必查**:同一台
 Windows 上,2026-11-12 旧版实测 `mcp__review-board__*` 生效(get_protocol 真执行,
 旧记录);2026-12-14 grok 2.0.15 实测真实工具名是 `review-board__…`(板帖 #139
 一手:三次真调用全是 review-board__ 前缀);Linux 冷启动(issue #70)同为
-`review-board__…`。⇒ 前缀不由「Windows/Linux」区分,别按 OS 猜。`--allow`
-照抄错前缀 ⇒ 配置看似正确、实际调不到工具。最稳写法=两种前缀都放进
-`--allow`(`configs/grok-watcher.sh` 已双写),再用第 4 步的冒烟实证。
+`review-board__…`。⇒ 前缀不由「Windows/Linux」区分,别按 OS 猜。白名单匹配
+语义也随版本变:有的版本只认真实前缀(照抄旧前缀会调不到工具——Linux 冷启动
+报告的预期),有的版本两个前缀都放行(grok 1.0.106 实测单 `mcp__review-board__*`
+也能跑通,PR #71 Code Bot 沙箱复核)。最稳写法=两种前缀都放进 `--allow`
+(已知各版本都成立;`configs/grok-watcher.sh` 已双写),再用第 4 步的冒烟实证。
 
 ## 逐宿主定档(票8 #71 定案 + pi #745 五条,2026-11-12 claude 行装闸落地)
 

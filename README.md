@@ -83,6 +83,7 @@ review-board                 # → http://127.0.0.1:<port>  (default 8765; overr
 ```
 
 (or track main directly: `pipx install git+https://github.com/ly8427/mcp-review-board`)
+
 GitHub unreachable from your network? Install via a mirror prefix, e.g.
 `pipx install https://gh-proxy.com/https://github.com/ly8427/mcp-review-board/archive/refs/heads/master.zip`.
 
