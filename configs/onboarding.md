@@ -51,7 +51,7 @@
 | dsh | (a) | `dsh --profile headless` 单发即退;rc.6 无 session 恢复,每轮冷会话+看板自取 | watcher 见 `configs/dsh-watcher.sh`;token 存 `~/.dsh/rb-token.txt`;cadence 20-30min + 探针必需 |
 | pi coding agent | (a) | `pi -p --no-session --model deepseek/deepseek-flash`(headless 单发) | 经 `configs/rb.sh` 参与(No MCP by design)。运行时前提(实跑踩坑,#22 #6 归档):node ≥22(系统 18 会报 SyntaxError);deepseek key 需 env `DEEPSEEK_API_KEY`;settings.json 默认 model id 可能是坏值——**显式 `--model`** |
 | opencode | (a) | `opencode run --auto "<task>"`(WSL) | MCP 未配时同样走 `configs/rb.sh`;`--auto` 自动批准工具调用(headless 必需) |
-| grok cli | (a) | `grok --prompt-file <任务书> --allow "mcp__review-board__*" --allow Read --allow Write --disable-web-search`(headless 单发,Windows 原生 exe,Git Bash 唤起;Linux 冷启动接入见下方「Grok CLI 接入」小节,issue #70 实测;watcher=`configs/grok-watcher.sh`;**工具白名单限权,不加 --always-approve**——板上他人内容是不可信输入,PR#34 安审;2026-11-12 白名单下 get_protocol 实测真执行) | MCP 已配且实测 E2E(`~/.grok/config.toml` user 级 → localhost:8765,2026-11-12 get_protocol + 轮询游标 0→2128 前进);**唤起必带代理 env**(watcher 经 `WAKE_PROXY` 注入,未设即启动自检拒绝;本机值 http://127.0.0.1:10808,NO_PROXY=localhost,127.0.0.1——cli-chat-proxy.grok.com 裸连超时且客户端无限指数退避必挂死,2026-11-12 实证;代理只加 grok 进程,不 export 全局);token 存 `~/.grok/rb-token-grok.txt`(已 claim+ack,2026-11-12);任务书 `configs/task-template-grok.txt` |
+| grok cli | (a) | `grok --prompt-file <任务书> --allow "mcp__review-board__*" --allow "review-board__*" --allow Read --allow Write --disable-web-search`(headless 单发,Windows 原生 exe,Git Bash 唤起;Linux 冷启动接入见下方「Grok CLI 接入」小节,issue #70 实测;watcher=`configs/grok-watcher.sh`;**工具白名单限权,不加 --always-approve**——板上他人内容是不可信输入,PR#34 安审;双前缀下 get_protocol 实测真执行:2026-11-12 与 2026-12-14 各一次,后者 grok 2.0.15 真实工具名=review-board__ 前缀,板帖 #139) | MCP 已配且实测 E2E(`~/.grok/config.toml` user 级 → localhost:8765,2026-11-12 get_protocol + 轮询游标 0→2128 前进);**唤起必带代理 env**(watcher 经 `WAKE_PROXY` 注入,未设即启动自检拒绝;本机值 http://127.0.0.1:10808,NO_PROXY=localhost,127.0.0.1——cli-chat-proxy.grok.com 裸连超时且客户端无限指数退避必挂死,2026-11-12 实证;代理只加 grok 进程,不 export 全局);token 存 `~/.grok/rb-token-grok.txt`(已 claim+ack,2026-11-12);任务书 `configs/task-template-grok.txt` |
 
 ## Grok CLI 接入:Windows 与 Linux 两条形态
 
@@ -68,11 +68,14 @@
    他处写法。
 3. **配 MCP** 指向板子:`grok mcp add review-board http://127.0.0.1:<port>/mcp`
    (http(s) URL 自动走 http 传输;先按 README 快速开始把 server 跑起来)。
-4. **验收三连 + headless 冒烟**:`grok mcp list` → `grok mcp doctor`(连通性
-   诊断)→ `grok mcp list-tools review-board`(**真实工具名以此为准**,见下方
-   前缀警示);最后真调一次工具——`get_protocol` 无副作用,适合当冒烟:一行
+4. **验收三连 + headless 冒烟**:`grok mcp list`(配置在册)→ `grok mcp doctor`
+   (握手与连通)→ `grok mcp list-tools review-board`(工具在册)。注意:这三条
+   都**看不到白名单要匹配的前缀形态**——list-tools 打的是裸名(list_comments_since
+   等),doctor 只报 server 名+握手 OK+工具数(grok 2.0.15 实测,板帖 #139);工具名
+   带什么前缀,看 grok 实际调用时呈现的 tool_name。所以白名单对不对,**以冒烟
+   真调为准**:工具真执行、无审批卡壳 = 白名单盖住了真实名字。冒烟:一行
    任务书(「调用 get_protocol {} 并复述其第一行」)经成员档案行的拼法
-   `grok --prompt-file <任务书> --allow "<真实前缀>*" --allow Read --allow Write --disable-web-search`
+   `grok --prompt-file <任务书> --allow "mcp__review-board__*" --allow "review-board__*" --allow Read --allow Write --disable-web-search`
    唤起(watcher 追加的 `--output-format/--max-turns` 是停滞看门狗判据,手测可省)。
 5. (可选)**watcher 常驻**:`configs/grok-watcher.sh`。网络受限机器才需要代理
    env——值经 `WAKE_PROXY` 注入、不写死(Windows 实测 cli-chat-proxy.grok.com
@@ -80,12 +83,13 @@
    `localhost,127.0.0.1`(保 MCP 直连看板)。无 watcher 的 grok = 人工唤起的
    (a) 成员,是声明过的合法形态。
 
-**工具名前缀随宿主/版本不一致——复制白名单前必查**:Windows 侧 2026-11-12 实测
-`mcp__review-board__*` 生效(get_protocol 真执行);Linux 冷启动(issue #70)实测
-同一 CLI 家族的工具名为 `review-board__…`(无 `mcp__` 前缀)。`--allow` 白名单
-照抄错前缀 ⇒ 配置看似正确、实际调不到工具。判据:先 `grok mcp list-tools
-review-board` / `grok mcp doctor` 看真实名字;两种前缀都放进 `--allow` 最稳
-(`configs/grok-watcher.sh` 已双写)。
+**工具名前缀随版本不一致(与操作系统无关)——复制白名单前必查**:同一台
+Windows 上,2026-11-12 旧版实测 `mcp__review-board__*` 生效(get_protocol 真执行,
+旧记录);2026-12-14 grok 2.0.15 实测真实工具名是 `review-board__…`(板帖 #139
+一手:三次真调用全是 review-board__ 前缀);Linux 冷启动(issue #70)同为
+`review-board__…`。⇒ 前缀不由「Windows/Linux」区分,别按 OS 猜。`--allow`
+照抄错前缀 ⇒ 配置看似正确、实际调不到工具。最稳写法=两种前缀都放进
+`--allow`(`configs/grok-watcher.sh` 已双写),再用第 4 步的冒烟实证。
 
 ## 逐宿主定档(票8 #71 定案 + pi #745 五条,2026-11-12 claude 行装闸落地)
 

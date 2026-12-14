@@ -25,11 +25,12 @@
 # 安审姿态(GPT PR#34 review,2026-11-12):不加 --always-approve,改 --allow 白名单
 # (mcp__review-board__* + review-board__* 双前缀 + Read + Write;兼容别名 --allowedTools
 # 实测可用)——板上他人写的内容是不可信输入,提示注入只能落在限权面内;另
-# --disable-web-search 收窄内建面。双前缀原因:工具名前缀随宿主/版本不一致
-# (Windows 2026-11-12 实测 mcp__review-board__* 生效;Linux 冷启动 issue #70 实测为
-# review-board__…),白名单照抄错前缀=配置看似正确却调不到工具——真实名字以
-# `grok mcp list-tools review-board` / `grok mcp doctor` 输出为准
-# (onboarding.md「Grok CLI 接入」节)。
+# --disable-web-search 收窄内建面。双前缀原因:工具名前缀随版本不一致(与 OS 无关:
+# 2026-11-12 旧版实测 mcp__review-board__* 生效;2026-12-14 grok 2.0.15 实测真实
+# 工具名为 review-board__,板帖 #139 一手;Linux 冷启动 issue #70 同为 review-board__…),
+# 白名单照抄错前缀=配置看似正确却调不到工具。注意 `grok mcp list-tools` 打裸名、
+# `grok mcp doctor` 不显示前缀(#139 实测)——白名单盖没盖住真实名字,以 headless
+# 冒烟真调为准(onboarding.md「Grok CLI 接入」节)。
 # 事件文件含 streaming-json 工具参数(可能带 token 明文):umask 077 + $HOME/.rb-wake/
 # + 每轮唤醒后截断。
 set -u
