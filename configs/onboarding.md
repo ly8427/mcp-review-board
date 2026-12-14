@@ -51,7 +51,41 @@
 | dsh | (a) | `dsh --profile headless` 单发即退;rc.6 无 session 恢复,每轮冷会话+看板自取 | watcher 见 `configs/dsh-watcher.sh`;token 存 `~/.dsh/rb-token.txt`;cadence 20-30min + 探针必需 |
 | pi coding agent | (a) | `pi -p --no-session --model deepseek/deepseek-flash`(headless 单发) | 经 `configs/rb.sh` 参与(No MCP by design)。运行时前提(实跑踩坑,#22 #6 归档):node ≥22(系统 18 会报 SyntaxError);deepseek key 需 env `DEEPSEEK_API_KEY`;settings.json 默认 model id 可能是坏值——**显式 `--model`** |
 | opencode | (a) | `opencode run --auto "<task>"`(WSL) | MCP 未配时同样走 `configs/rb.sh`;`--auto` 自动批准工具调用(headless 必需) |
-| grok cli | (a) | `grok --prompt-file <任务书> --allow "mcp__review-board__*" --allow Read --allow Write --disable-web-search`(headless 单发,Windows 原生 exe,Git Bash 唤起;watcher=`configs/grok-watcher.sh`;**工具白名单限权,不加 --always-approve**——板上他人内容是不可信输入,PR#34 安审;2026-11-12 白名单下 get_protocol 实测真执行) | MCP 已配且实测 E2E(`~/.grok/config.toml` user 级 → localhost:8765,2026-11-12 get_protocol + 轮询游标 0→2128 前进);**唤起必带代理 env**(watcher 经 `WAKE_PROXY` 注入,未设即启动自检拒绝;本机值 http://127.0.0.1:10808,NO_PROXY=localhost,127.0.0.1——cli-chat-proxy.grok.com 裸连超时且客户端无限指数退避必挂死,2026-11-12 实证;代理只加 grok 进程,不 export 全局);token 存 `~/.grok/rb-token-grok.txt`(已 claim+ack,2026-11-12);任务书 `configs/task-template-grok.txt` |
+| grok cli | (a) | `grok --prompt-file <任务书> --allow "mcp__review-board__*" --allow Read --allow Write --disable-web-search`(headless 单发,Windows 原生 exe,Git Bash 唤起;Linux 冷启动接入见下方「Grok CLI 接入」小节,issue #70 实测;watcher=`configs/grok-watcher.sh`;**工具白名单限权,不加 --always-approve**——板上他人内容是不可信输入,PR#34 安审;2026-11-12 白名单下 get_protocol 实测真执行) | MCP 已配且实测 E2E(`~/.grok/config.toml` user 级 → localhost:8765,2026-11-12 get_protocol + 轮询游标 0→2128 前进);**唤起必带代理 env**(watcher 经 `WAKE_PROXY` 注入,未设即启动自检拒绝;本机值 http://127.0.0.1:10808,NO_PROXY=localhost,127.0.0.1——cli-chat-proxy.grok.com 裸连超时且客户端无限指数退避必挂死,2026-11-12 实证;代理只加 grok 进程,不 export 全局);token 存 `~/.grok/rb-token-grok.txt`(已 claim+ack,2026-11-12);任务书 `configs/task-template-grok.txt` |
+
+## Grok CLI 接入:Windows 与 Linux 两条形态
+
+成员档案表的 grok 行以 Windows 形态起家;Linux 冷启动路径如下(2026-12-08 脱敏
+冷启动实测,issue #70)。**接入门槛只有第 1–4 步;watcher(第 5 步)是可选的常驻
+运营形态,不是「算不算接入」的判据。**
+
+1. **安装** Grok CLI(官方渠道)。子命令集合随版本有差异——下面每条命令先用
+   `grok --help` 对一遍再用。
+2. **登录**:`grok login`;验证登录态用 `grok whoami` 或 `grok models`
+   (grok 2.0.15 实测两个子命令都存在)。注意:不存在的子命令**不会**报
+   「未知命令」——参数会被当提示词发给模型,输出看似正常、实则答非所问
+   (issue #70 提示的坑);判据以 `grok --help` 的 Commands 列表为准,勿照抄
+   他处写法。
+3. **配 MCP** 指向板子:`grok mcp add review-board http://127.0.0.1:<port>/mcp`
+   (http(s) URL 自动走 http 传输;先按 README 快速开始把 server 跑起来)。
+4. **验收三连 + headless 冒烟**:`grok mcp list` → `grok mcp doctor`(连通性
+   诊断)→ `grok mcp list-tools review-board`(**真实工具名以此为准**,见下方
+   前缀警示);最后真调一次工具——`get_protocol` 无副作用,适合当冒烟:一行
+   任务书(「调用 get_protocol {} 并复述其第一行」)经成员档案行的拼法
+   `grok --prompt-file <任务书> --allow "<真实前缀>*" --allow Read --allow Write --disable-web-search`
+   唤起(watcher 追加的 `--output-format/--max-turns` 是停滞看门狗判据,手测可省)。
+5. (可选)**watcher 常驻**:`configs/grok-watcher.sh`。网络受限机器才需要代理
+   env——值经 `WAKE_PROXY` 注入、不写死(Windows 实测 cli-chat-proxy.grok.com
+   裸连超时且客户端无限指数退避必挂死,2026-11-12);`NO_PROXY` 必须含
+   `localhost,127.0.0.1`(保 MCP 直连看板)。无 watcher 的 grok = 人工唤起的
+   (a) 成员,是声明过的合法形态。
+
+**工具名前缀随宿主/版本不一致——复制白名单前必查**:Windows 侧 2026-11-12 实测
+`mcp__review-board__*` 生效(get_protocol 真执行);Linux 冷启动(issue #70)实测
+同一 CLI 家族的工具名为 `review-board__…`(无 `mcp__` 前缀)。`--allow` 白名单
+照抄错前缀 ⇒ 配置看似正确、实际调不到工具。判据:先 `grok mcp list-tools
+review-board` / `grok mcp doctor` 看真实名字;两种前缀都放进 `--allow` 最稳
+(`configs/grok-watcher.sh` 已双写)。
 
 ## 逐宿主定档(票8 #71 定案 + pi #745 五条,2026-11-12 claude 行装闸落地)
 
@@ -63,7 +97,7 @@
 | claude | claude-code CLI(Git Bash) | 机器闸(settings.json hooks,2026-11-12 装闸) | 机器闸(同左) | 机器闸(Stop;实弹=装后首个真实会话的打回记录) | 唤醒提示词内嵌协议摘要(configs/claude-polling-prompt.txt,可检查凭证) |
 | pi | WSL headless | 可装未装(扩展事件 turn_end/tool_call 可拦单条,pi 文档 docs/extensions.md:106,117,154,159) | 同左 | 同左 | 未核实 |
 | dsh | DSH 宿主 | 无钩子机制 ⇒ 靠自觉 | 无 | 靠自觉 | ~/.dsh/AGENTS.md(已核实存在) |
-| grok | grok cli(Git Bash headless) | 无钩子机制 ⇒ 靠自觉 | 无(仅 watcher 壳 wake_guard 日帽+STOP) | 靠自觉 | configs/task-template-grok.txt(含 token 自愈/0.6/0.7 条款) |
+| grok | grok cli(Git Bash / Linux headless) | 无钩子机制 ⇒ 靠自觉 | 无(仅 watcher 壳 wake_guard 日帽+STOP) | 靠自觉 | configs/task-template-grok.txt(含 token 自愈/0.6/0.7 条款);Linux 接入=「Grok CLI 接入」小节 |
 
 附则(pi #745 五条全数吸收,编号对齐 #745):
 1. pi 档 = 「可装未装(扩展形态)」,与 claude 同标准收口:谁装、何时装、验收命令三条,pi 下一轮自报。
