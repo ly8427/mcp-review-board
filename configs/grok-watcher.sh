@@ -11,11 +11,15 @@
 #     configs/task-template-grok.txt + 尾部一行看板注入——唤起者零代写(v2.3 peer-wake 收窄条款)。
 #
 # 与 claude/pi 的关键差异(全部来自 2026-11-12 实测):
-#   1) **唤起必带代理 env**: grok 的 API 域名 cli-chat-proxy.grok.com 本机裸连超时,
-#      客户端陷入无限指数退避(20s→40s→…永不收敛,debug 日志实证)——不带代理的唤醒
-#      必挂死。系统代理 127.0.0.1:10808 开启但 grok 不读系统设置,只读环境变量。
-#      同时 NO_PROXY 必须含 localhost,127.0.0.1(保 MCP 直连看板不被代理劫持)。
+#   1) **代理 env 可选,受限网络必带**: grok 的 API 域名 cli-chat-proxy.grok.com 在
+#      受限网络裸连会无限指数退避(20s→40s→…永不收敛,debug 日志实证,2026-11-12
+#      Windows)——这类机器必须 WAKE_PROXY 注入;直连可达的环境可不设(2026-12-14Z
+#      PR #71 Code Bot Linux 沙箱复核后由「必带」改为可选)。watcher 只在 WAKE_PROXY
+#      非空时注入大小写四个代理变量,未设则显式 -u 清空四个(防继承外部代理,
+#      Bugbot 复核指认);NO_PROXY 恒含 localhost,127.0.0.1(保 MCP 直连看板
+#      不被代理劫持)。
 #      代理 env 只加在 grok 调用上,不 export 全局——探针 curl 保持直连。
+#      直连若挂死由停滞看门狗兜底(头注 3),失败计入 C1.2 闸。
 #   2) 任务书经 --prompt-file 传入(不经命令行参数,避开引号/长度坑;grok 原生支持)。
 #   3) 停滞看门狗(pi-watcher thread #24 形态): streaming-json 输出重定向到事件文件,
 #      静默 180s 即杀——防 1) 的无限重试挂死占住单飞锁、停摆心跳。
@@ -23,8 +27,16 @@
 # 运行(Git Bash): bash configs/grok-watcher.sh
 #
 # 安审姿态(GPT PR#34 review,2026-11-12):不加 --always-approve,改 --allow 白名单
-# (mcp__review-board__* + Read + Write;兼容别名 --allowedTools 实测可用)——板上他人
-# 写的内容是不可信输入,提示注入只能落在限权面内;另 --disable-web-search 收窄内建面。
+# (mcp__review-board__* + review-board__* 双前缀 + Read + Write;兼容别名 --allowedTools
+# 实测可用)——板上他人写的内容是不可信输入,提示注入只能落在限权面内;另
+# --disable-web-search 收窄内建面。双前缀原因:工具名前缀随版本不一致(与 OS 无关:
+# 2026-11-12 旧版实测 mcp__review-board__* 生效;2026-12-14 grok 2.0.15 实测真实
+# 工具名为 review-board__,板帖 #139 一手;Linux 冷启动 issue #70 同为 review-board__…),
+# 白名单匹配语义也随版本变(有的版本只认真实前缀;有的版本两前缀都放行——grok
+# 1.0.106 实测单 mcp__ 前缀也能跑通,PR #71 Code Bot 沙箱复核);双前缀双写在已知
+# 各版本都成立。注意 `grok mcp list-tools` 打裸名、
+# `grok mcp doctor` 不显示前缀(#139 实测)——白名单盖没盖住真实名字,以 headless
+# 冒烟真调为准(onboarding.md「Grok CLI 接入」节)。
 # 事件文件含 streaming-json 工具参数(可能带 token 明文):umask 077 + $HOME/.rb-wake/
 # + 每轮唤醒后截断。
 set -u
@@ -39,12 +51,23 @@ MAX_WAKES="${MAX_WAKES:-72}"                       # 20min × 72 = 24h 满打满
 . "$(cd "$(dirname "$0")" && pwd)/wake_guard.sh" 2>/dev/null || {
   echo "[wake-guard] 找不到 wake_guard.sh，拒绝无上限启动（票3）"; exit 2; }
 wg_preflight grok-watcher "$INTERVAL"
-GROK_BIN="${GROK_BIN:-$HOME/.grok/bin/grok.exe}"
-WAKE_PROXY="${WAKE_PROXY:-}"   # 本机代理面经 env 注入(头注 1);不写死机器地址(PR#34 review Low)
-if [ -z "$WAKE_PROXY" ]; then
-  echo "[preflight] WAKE_PROXY 未设置——grok 唤起必带代理 env(裸连 cli-chat-proxy.grok.com 无限退避挂死,2026-11-12 实证)。"
-  echo "  示例: export WAKE_PROXY=http://127.0.0.1:10808   # 换代理面时只改这里"
+# GROK_BIN 解析(跨宿主,PR #71 Code Bot 沙箱复核):env 覆写 > PATH 里的 grok
+# > ~/.grok/bin/grok(Linux 官方安装路径) > ~/.grok/bin/grok.exe(Windows 旧默认)。
+# PATH 不能全信:reboot/cron 拉起的常驻进程 PATH 常被裁剪(Bugbot 复核指认),
+# ~/.grok/bin 两级回退必须逐级 -x 实测;全无 ⇒ 大声报错退出(fail-closed)。
+GROK_BIN="${GROK_BIN:-$(command -v grok 2>/dev/null || true)}"
+if [ -z "$GROK_BIN" ] && [ -x "$HOME/.grok/bin/grok" ]; then GROK_BIN="$HOME/.grok/bin/grok"; fi
+if [ -z "$GROK_BIN" ] && [ -x "$HOME/.grok/bin/grok.exe" ]; then GROK_BIN="$HOME/.grok/bin/grok.exe"; fi
+if [ ! -x "$GROK_BIN" ]; then
+  echo "[preflight] 找不到可执行的 grok:试过 \$GROK_BIN、PATH 里的 grok、$HOME/.grok/bin/grok、$HOME/.grok/bin/grok.exe。"
+  echo "  Linux 安装后通常 command -v grok 即得;或显式 export GROK_BIN=/路径/grok"
   exit 2
+fi
+WAKE_PROXY="${WAKE_PROXY:-}"   # 代理可选(头注 1):网络受限机器才注入;不写死机器地址(PR#34 review Low)
+if [ -z "$WAKE_PROXY" ]; then
+  echo "[preflight] WAKE_PROXY 未设置——直连唤起(不注入代理 env)。"
+  echo "  受限网络上 grok 裸连 cli-chat-proxy.grok.com 会无限退避挂死(2026-11-12 实证),"
+  echo "  届时停滞看门狗会在 180s 杀掉并计败;需要代理时: export WAKE_PROXY=http://127.0.0.1:<本机代理端口>"
 fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROMPT_TEMPLATE="$SCRIPT_DIR/task-template-grok.txt"
@@ -116,11 +139,22 @@ cycle() {
   # 后台只放 grok 本体(不能把 cd&&grok 整体后台:杀外壳会留孤儿 grok 继续跑,
   # 「取消≠死亡」事故同形);WPID 即 grok 自身,kill 直达。
   : > "$EV"
+  # 代理 env 只在 WAKE_PROXY 非空时注入;未设则显式 -u 清空(防继承外部代理)。
+  # 大小写四个变量都处理(grok/curl 系 CLI 也读小写 https_proxy/http_proxy,
+  # Bugbot 复核指认);NO_PROXY/no_proxy 恒设(保 MCP 直连看板)。
+  # 只作用于 grok 进程,不 export 全局。
+  if [ -n "$WAKE_PROXY" ]; then
+    WAKE_ENV=(env HTTPS_PROXY="$WAKE_PROXY" HTTP_PROXY="$WAKE_PROXY" \
+                   https_proxy="$WAKE_PROXY" http_proxy="$WAKE_PROXY" \
+                   NO_PROXY="localhost,127.0.0.1" no_proxy="localhost,127.0.0.1")
+  else
+    WAKE_ENV=(env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy \
+                   NO_PROXY="localhost,127.0.0.1" no_proxy="localhost,127.0.0.1")
+  fi
   if ( cd "$HOME"
-       env HTTPS_PROXY="$WAKE_PROXY" HTTP_PROXY="$WAKE_PROXY" \
-           NO_PROXY="localhost,127.0.0.1" \
-           "$GROK_BIN" --prompt-file "$TASK_FILE" \
-           --allow "mcp__review-board__*" --allow "Read" --allow "Write" \
+       "${WAKE_ENV[@]}" "$GROK_BIN" --prompt-file "$TASK_FILE" \
+           --allow "mcp__review-board__*" --allow "review-board__*" \
+           --allow "Read" --allow "Write" \
            --disable-web-search --max-turns 40 \
            --output-format streaming-json --no-alt-screen > "$EV" 2>&1 &
        WPID=$!
