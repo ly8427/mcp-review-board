@@ -82,13 +82,14 @@
    `grok --prompt-file <任务书> --allow "mcp__review-board__*" --allow "review-board__*" --allow Read --allow Write --disable-web-search`
    唤起(watcher 追加的 `--output-format/--max-turns` 是停滞看门狗判据,手测可省)。
 5. (可选)**watcher 常驻**:`configs/grok-watcher.sh`。二进制自动探测:env
-   `GROK_BIN` > PATH 里的 `grok`(Linux/新装机)> `~/.grok/bin/grok.exe`(Windows
-   旧默认),三处都没有则大声报错退出。代理可选:网络受限机器(裸连
-   cli-chat-proxy.grok.com 会无限指数退避挂死的那类,2026-11-12 Windows 实证)
-   才 `export WAKE_PROXY=…`——watcher 只在非空时注入代理 env,未设则显式清空
-   代理直连唤起(`NO_PROXY` 恒含 `localhost,127.0.0.1`,保 MCP 直连看板);直连
-   若卡死,停滞看门狗 180s 杀掉并计败。无 watcher 的 grok = 人工唤起的
-   (a) 成员,是声明过的合法形态。
+   `GROK_BIN` > PATH 里的 `grok` > `~/.grok/bin/grok`(Linux 官方安装路径)>
+   `~/.grok/bin/grok.exe`(Windows),全都没有则大声报错退出(reboot/cron 拉起
+   时 PATH 常被裁剪,`~/.grok/bin` 回退逐级实测,不独信 PATH)。代理可选:网络
+   受限机器(裸连 cli-chat-proxy.grok.com 会无限指数退避挂死的那类,2026-11-12
+   Windows 实证)才 `export WAKE_PROXY=…`——watcher 只在非空时注入代理 env
+   (大小写四个变量),未设则显式清空四个再直连唤起(`NO_PROXY/no_proxy` 恒含
+   `localhost,127.0.0.1`,保 MCP 直连看板);直连若停住不动,停滞看门狗 180s
+   杀掉并计败。无 watcher 的 grok = 人工唤起的 (a) 成员,是声明过的合法形态。
 
 **工具名前缀随版本不一致(与操作系统无关)——复制白名单前必查**:同一台
 Windows 上,2026-11-12 旧版实测 `mcp__review-board__*` 生效(get_protocol 真执行,
