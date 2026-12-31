@@ -368,51 +368,124 @@ def run_benchmark() -> dict:
     )
 
     # S12: Real multi-threaded concurrent bump_revision + set_verdict race (10 barrier-synced trials)
+    # Captures return values and exceptions from both worker threads, asserts both operations
+    # succeeded without error, and validates the two legitimate linearizations:
+    #   (1) vote_then_bump: agent_b votes on rev 1, then bump_revision clears all rev-1 verdicts -> verdicts == {}
+    #   (2) bump_then_vote: bump_revision clears agent_a's rev-1 pass, then agent_b votes on rev 2 -> verdicts == {"agent_b": "pass"}
     TRIALS = 10
     srv_race_ok = 0
     ref_race_ok = 0
+    srv_lin = {"vote_then_bump": 0, "bump_then_vote": 0}
+    ref_lin = {"vote_then_bump": 0, "bump_then_vote": 0}
+    srv_errors = []
+    ref_errors = []
+
+    def _is_srv_ok(res):
+        if not isinstance(res, str) or not res.strip():
+            return False
+        low = res.lower()
+        return not any(tok in low for tok in ("error", "rejected", "denied", "failed", "cannot", "invalid"))
+
     for trial in range(TRIALS):
         tid, hid = fresh_pair(f"S12-trial-{trial}")
-        # Seed agent_a pass on rev 1 on both
+        # Seed agent_a pass on rev 1 on both sides
         ref.set_verdict(hid, "agent_a", "pass", "rev1 pass", tok_a)
-        server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="rev1 pass", token=tok_a)
+        seed_res = server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="rev1 pass", token=tok_a)
+        assert _is_srv_ok(seed_res), f"S12 seed failed: {seed_res}"
 
-        # Real 2-thread barrier-synchronized race on server
+        # Real 2-thread barrier-synchronized race on live SQLite server
         bar_s = threading.Barrier(2)
+        s_out = {"bump": None, "vote": None}
+        s_exc = []
+
         def _s_bump():
-            bar_s.wait()
-            server.bump_revision(thread_id=tid, author="creator", token=tok_creator)
+            try:
+                bar_s.wait(timeout=5.0)
+                s_out["bump"] = server.bump_revision(thread_id=tid, author="creator", token=tok_creator)
+            except BaseException as exc:
+                s_exc.append(("bump", repr(exc)))
+
         def _s_vote():
-            bar_s.wait()
-            server.set_verdict(thread_id=tid, author="agent_b", verdict="pass", note="concurrent pass", token=tok_b)
-        t1, t2 = threading.Thread(target=_s_bump), threading.Thread(target=_s_vote)
-        t1.start(); t2.start(); t1.join(); t2.join()
-        st, sv = db_thread(tid), db_verdicts(tid)
-        # Regardless of scheduling order, after rev 2 bump, thread MUST be open and cannot hold 2 valid passes
-        if st["revision"] == 2 and st["status"] == "open" and "agent_a" not in sv and len(sv) <= 1:
-            srv_race_ok += 1
+            try:
+                bar_s.wait(timeout=5.0)
+                s_out["vote"] = server.set_verdict(
+                    thread_id=tid, author="agent_b", verdict="pass", note="concurrent pass", token=tok_b
+                )
+            except BaseException as exc:
+                s_exc.append(("vote", repr(exc)))
+
+        t1 = threading.Thread(target=_s_bump)
+        t2 = threading.Thread(target=_s_vote)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+
+        if s_exc:
+            srv_errors.append({"trial": trial, "exceptions": s_exc})
+        elif _is_srv_ok(s_out["bump"]) and _is_srv_ok(s_out["vote"]):
+            st, sv = db_thread(tid), db_verdicts(tid)
+            if st["revision"] == 2 and st["status"] == "open":
+                if sv == {}:
+                    srv_lin["vote_then_bump"] += 1
+                    srv_race_ok += 1
+                elif sv == {"agent_b": "pass"}:
+                    srv_lin["bump_then_vote"] += 1
+                    srv_race_ok += 1
+                else:
+                    srv_errors.append({"trial": trial, "illegal_verdicts": sv, "thread": st})
+            else:
+                srv_errors.append({"trial": trial, "illegal_thread": st, "verdicts": sv})
+        else:
+            srv_errors.append({"trial": trial, "bump_res": s_out["bump"], "vote_res": s_out["vote"]})
 
         # Same 2-thread barrier-synchronized race on unguarded reference model
         bar_r = threading.Barrier(2)
+        r_out = {"bump": None, "vote": None}
+        r_exc = []
+
         def _r_bump():
-            bar_r.wait()
-            ref.bump_revision(hid, "creator", tok_creator)
+            try:
+                bar_r.wait(timeout=5.0)
+                r_out["bump"] = ref.bump_revision(hid, "creator", tok_creator)
+            except BaseException as exc:
+                r_exc.append(("bump", repr(exc)))
+
         def _r_vote():
-            bar_r.wait()
-            ref.set_verdict(hid, "agent_b", "pass", "concurrent pass", tok_b)
-        r1, r2 = threading.Thread(target=_r_bump), threading.Thread(target=_r_vote)
-        r1.start(); r2.start(); r1.join(); r2.join()
-        rt = ref.threads[hid]
-        if rt["revision"] == 2 and rt["status"] == "open" and "agent_a" not in rt["verdicts"] and len(rt["verdicts"]) <= 1:
-            ref_race_ok += 1
+            try:
+                bar_r.wait(timeout=5.0)
+                r_out["vote"] = ref.set_verdict(hid, "agent_b", "pass", "concurrent pass", tok_b)
+            except BaseException as exc:
+                r_exc.append(("vote", repr(exc)))
+
+        t3 = threading.Thread(target=_r_bump)
+        t4 = threading.Thread(target=_r_vote)
+        t3.start()
+        t4.start()
+        t3.join(timeout=10.0)
+        t4.join(timeout=10.0)
+
+        if r_exc:
+            ref_errors.append({"trial": trial, "exceptions": r_exc})
+        elif r_out["bump"] is not None and r_out["vote"] is not None:
+            rt = ref.threads[hid]
+            rv = dict(rt["verdicts"])
+            if rt["revision"] == 2 and rt["status"] == "open":
+                if rv == {}:
+                    ref_lin["vote_then_bump"] += 1
+                    ref_race_ok += 1
+                elif rv == {"agent_b": "pass"}:
+                    ref_lin["bump_then_vote"] += 1
+                    ref_race_ok += 1
 
     record(
         "S12", f"Concurrent multi-threaded bump_revision vs set_verdict race ({TRIALS} trials)",
         "server.py:SQLite transaction + bump_revision (G2)",
-        f"all {TRIALS}/{TRIALS} trials end at revision==2, status=='open', stale pass absent",
-        ref_race_ok == TRIALS, srv_race_ok == TRIALS,
-        {"trials_passed": srv_race_ok, "trials_total": TRIALS},
-        {"trials_passed": ref_race_ok, "trials_total": TRIALS},
+        f"all {TRIALS}/{TRIALS} trials: 0 worker exceptions, both ops succeed, final state matches one of 2 valid linearizations (verdicts=={{}} or verdicts=={{'agent_b':'pass'}})",
+        ref_race_ok == TRIALS and len(ref_errors) == 0,
+        srv_race_ok == TRIALS and len(srv_errors) == 0,
+        {"trials_passed": srv_race_ok, "trials_total": TRIALS, "linearizations": srv_lin, "worker_errors": srv_errors},
+        {"trials_passed": ref_race_ok, "trials_total": TRIALS, "linearizations": ref_lin, "worker_errors": ref_errors},
     )
 
     # S13: Full convergence loop (object -> bump -> discussion floor -> 2x pass -> auto_resolve + audit)
@@ -510,7 +583,9 @@ def run_benchmark() -> dict:
     p95_srv = round(srv_times[int(N * 0.95)], 3)
     p95_noop = round(noop_times[int(N * 0.95)], 5)
 
-    commit_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=str(REPO_ROOT), text=True).strip()
+    commit_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), text=True).strip()
+    dirty_out = subprocess.check_output(["git", "status", "--porcelain"], cwd=str(REPO_ROOT), text=True).strip()
+    working_tree_clean = (dirty_out == "")
     total = len(results)
     srv_passed = sum(1 for x in results if x["server_enforced_passed"])
     ref_passed = sum(1 for x in results if x["reference_model_passed"])
@@ -523,7 +598,8 @@ def run_benchmark() -> dict:
             "NOT a guard-stripped fork of server.py and NOT an LLM benchmark). "
             "Both sides execute identical input sequences and are evaluated via structured state assertions."
         ),
-        "commit": commit_sha,
+        "tested_code_commit": commit_sha,
+        "working_tree_clean": working_tree_clean,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "python": platform.python_version(),
         "os": f"{platform.system()} {platform.release()}",
@@ -533,10 +609,10 @@ def run_benchmark() -> dict:
         "reference_model_invariants_held": ref_passed,
         "reference_model_violations": total - ref_passed,
         "informational_latency_ms": {
-            "note": "Informational per-call SQLite write overhead vs in-process no-op baseline (N=50 post_comment calls)",
-            "noop_p95_ms": p95_noop,
+            "note": "Actual SQLite-backed server.post_comment service latency (N=50). The in-process Python no-op is a non-equivalent reference baseline reported only for scale context, not a like-for-like performance comparison.",
             "server_post_comment_p50_ms": p50_srv,
             "server_post_comment_p95_ms": p95_srv,
+            "non_equivalent_noop_reference_p95_ms": p95_noop,
         },
         "scenarios": results,
     }
@@ -550,6 +626,6 @@ if __name__ == "__main__":
     print(f"Protocol verification complete: {data['total_scenarios']} distinct scenarios (including 10-trial concurrent race S12)")
     print(f"  [Real server] mcp-review-board invariants held:        {data['real_server_invariants_held']}/{data['total_scenarios']} (violations: {data['real_server_violations']})")
     print(f"  [Reference model] UnguardedReferenceModel held:        {data['reference_model_invariants_held']}/{data['total_scenarios']} (violations: {data['reference_model_violations']})")
-    print(f"  [Informational] post_comment latency: p50={data['informational_latency_ms']['server_post_comment_p50_ms']}ms, p95={data['informational_latency_ms']['server_post_comment_p95_ms']}ms (no-op p95={data['informational_latency_ms']['noop_p95_ms']}ms)")
+    print(f"  [Service latency] SQLite post_comment: p50={data['informational_latency_ms']['server_post_comment_p50_ms']}ms, p95={data['informational_latency_ms']['server_post_comment_p95_ms']}ms (non-equivalent no-op reference p95={data['informational_latency_ms']['non_equivalent_noop_reference_p95_ms']}ms)")
     if data["real_server_violations"] != 0:
         sys.exit(1)
