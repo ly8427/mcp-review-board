@@ -467,7 +467,7 @@ def run_benchmark() -> dict:
 
         if r_exc:
             ref_errors.append({"trial": trial, "exceptions": r_exc})
-        elif r_out["bump"] is not None and r_out["vote"] is not None:
+        elif not t3.is_alive() and not t4.is_alive():
             rt = ref.threads[hid]
             rv = dict(rt["verdicts"])
             if rt["revision"] == 2 and rt["status"] == "open":
