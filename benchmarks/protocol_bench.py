@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
-Deterministic Protocol Invariant & Convergence Benchmark for mcp-review-board.
+Protocol Invariant Verification & Reference Comparison for mcp-review-board.
 
-Measures the marginal effect of mcp-review-board's server-enforced convergence
-layer against an unguarded-state control harness (no LLM in the loop) across
-15 pinned multi-agent failure & convergence scenarios.
+Two clearly separated measurements on identical input sequences:
+  1. Real mcp-review-board server (live SQLite DBs per scenario, including a
+     10-trial multi-threaded concurrent bump_revision/set_verdict race).
+  2. UnguardedReferenceModel: a simplified in-memory state machine with no
+     protocol guards (NOT a guard-stripped fork of server.py, and NOT an LLM
+     benchmark) executed on the exact same input sequence for every scenario.
 
 Zero API keys required. 100% reproducible:
     python3 benchmarks/protocol_bench.py
@@ -19,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,13 +32,20 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-class UnguardedStateHarness:
-    """Control harness (no LLM in the loop): plain in-memory state with server guards removed."""
+class UnguardedReferenceModel:
+    """Simplified in-memory reference state machine without protocol guards (no LLM).
+
+    Executes the same input sequence as the real server for every scenario so
+    every assertion is evaluated dynamically on actual post-call state.
+    """
 
     def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
         self.threads: dict[int, dict] = {}
         self.next_id = 1
-        self.audit_events: list[dict] = []  # unguarded harness keeps no append-only audit log
+        self.audit_events: dict[int, list[str]] = {}
 
     def create_thread(self, title: str, author: str, quorum: list[str]) -> int:
         tid = self.next_id
@@ -46,32 +57,37 @@ class UnguardedStateHarness:
             "status": "open",
             "revision": 1,
             "verdicts": {},
+            "comments": [],
             "cursor": {m: 0 for m in quorum},
         }
+        self.audit_events[tid] = []
         return tid
 
-    def set_verdict(self, tid: int, author: str, verdict: str, note: str = "", token: str | None = None) -> bool:
+    def post_comment(self, tid: int, author: str, body: str) -> None:
+        self.threads[tid]["comments"].append({"author": author, "body": body})
+
+    def list_comments_since(self, tid: int, author: str) -> None:
+        self.threads[tid]["cursor"][author] = len(self.threads[tid]["comments"])
+
+    def set_verdict(self, tid: int, author: str, verdict: str, note: str = "", token: str | None = None) -> None:
         t = self.threads[tid]
-        t["verdicts"][author] = {"verdict": verdict, "note": note, "revision": t["revision"]}
-        if all(t["verdicts"].get(m, {}).get("verdict") == "pass" for m in t["quorum"]):
+        # Unguarded: accepts any author, any token, any note (even missing flip:), does not reopen
+        t["verdicts"][author] = verdict
+        if all(t["verdicts"].get(m) == "pass" for m in t["quorum"]):
             t["status"] = "resolved"
-        return True
 
-    def bump_revision(self, tid: int, author: str) -> bool:
-        # Unguarded: increments revision without clearing stale verdicts or checking creator
+    def bump_revision(self, tid: int, author: str, token: str | None = None) -> None:
+        # Unguarded: increments revision without creator check or clearing stale verdicts
         self.threads[tid]["revision"] += 1
-        return True
 
-    def set_status(self, tid: int, status: str) -> bool:
+    def set_status(self, tid: int, status: str, author: str) -> None:
         self.threads[tid]["status"] = status
-        return True
 
-    def set_quorum(self, tid: int, add: list[str]) -> bool:
+    def set_quorum(self, tid: int, author: str, add: list[str]) -> None:
         self.threads[tid]["quorum"].extend(add)
-        return True
 
     def get_thread(self, tid: int, reader: str) -> dict:
-        # Unguarded: naively bumps cursor on read
+        # Unguarded: mutates read cursor on read
         self.threads[tid]["cursor"][reader] = self.threads[tid]["cursor"].get(reader, 0) + 1
         return self.threads[tid]
 
@@ -85,27 +101,27 @@ def _extract_token(msg: str) -> str:
 
 def run_benchmark() -> dict:
     tmpdir = tempfile.mkdtemp(prefix="mrb-bench-")
-    db_path = os.path.join(tmpdir, "bench.db")
+    db_path = os.path.join(tmpdir, "init.db")
     os.environ["REVIEWBOARD_DB"] = db_path
     os.environ["REVIEWBOARD_DATA_DIR"] = tmpdir
     os.environ["REVIEWBOARD_WAKE_INFRA_REQUIRED"] = "0"
 
     import server  # noqa: E402
 
-    server.init_db()
-
     def register(name: str) -> str:
         tok = _extract_token(server.claim_token(author=name))
         server.ack_token(author=name, token=tok)
         return tok
 
-    tok_creator = register("creator")
-    tok_a = register("agent_a")
-    tok_b = register("agent_b")
-    tok_outsider = register("outsider")
-
+    tok_creator = ""
+    tok_a = ""
+    tok_b = ""
+    tok_outsider = ""
     sc_counter = [0]
-    def new_board_thread(title: str) -> int:
+    ref = UnguardedReferenceModel()
+
+    def fresh_pair(title: str) -> tuple[int, int]:
+        """Initialize an isolated SQLite DB for the real server and a fresh state for ref."""
         nonlocal db_path, tok_creator, tok_a, tok_b, tok_outsider
         sc_counter[0] += 1
         db_path = os.path.join(tmpdir, f"bench_{sc_counter[0]}.db")
@@ -126,16 +142,27 @@ def run_benchmark() -> dict:
         m = re.search(r"#(\d+)", out)
         if not m:
             raise RuntimeError(f"Failed to create thread: {out}")
-        return int(m.group(1))
+        tid = int(m.group(1))
+        ref.reset()
+        hid = ref.create_thread(title, "creator", ["agent_a", "agent_b"])
+        return tid, hid
 
-    def db_thread_status(tid: int) -> str:
+    def db_thread(tid: int) -> dict:
         conn = sqlite3.connect(db_path)
         try:
-            return conn.execute("SELECT status FROM threads WHERE id=?", (tid,)).fetchone()[0]
+            row = conn.execute("SELECT status, revision, quorum FROM threads WHERE id=?", (tid,)).fetchone()
+            return {"status": row[0], "revision": int(row[1]), "quorum": json.loads(row[2] or "[]")}
         finally:
             conn.close()
 
-    def db_event_actions(tid: int) -> list[str]:
+    def db_verdicts(tid: int) -> dict[str, str]:
+        conn = sqlite3.connect(db_path)
+        try:
+            return {r[0]: r[1] for r in conn.execute("SELECT author, verdict FROM verdicts WHERE thread_id=?", (tid,)).fetchall()}
+        finally:
+            conn.close()
+
+    def db_events(tid: int) -> list[str]:
         conn = sqlite3.connect(db_path)
         try:
             return [r[0] for r in conn.execute("SELECT action FROM verdict_events WHERE thread_id=? ORDER BY id", (tid,)).fetchall()]
@@ -150,129 +177,255 @@ def run_benchmark() -> dict:
         finally:
             conn.close()
 
-    harness = UnguardedStateHarness()
     results = []
 
-    def record(sid: str, name: str, site: str, unguarded_violated: bool, server_violated: bool, detail: str) -> None:
+    def record(
+        sid: str,
+        name: str,
+        site: str,
+        expected_state: str,
+        ref_holds: bool,
+        srv_holds: bool,
+        srv_observed: dict,
+        ref_observed: dict,
+    ) -> None:
         results.append({
             "id": sid,
             "scenario": name,
             "enforcement_site": site,
-            "unguarded_control_violated": unguarded_violated,
-            "server_enforced_violated": server_violated,
-            "detail": detail,
+            "expected_invariant": expected_state,
+            "server_enforced_passed": srv_holds,
+            "reference_model_passed": ref_holds,
+            "server_observed": srv_observed,
+            "reference_observed": ref_observed,
         })
 
-    # S01: Missing flip condition on object
-    tid = new_board_thread("S01")
-    hid = harness.create_thread("S01", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "agent_a", "object", "I dislike this.")
-    r = server.set_verdict(thread_id=tid, author="agent_a", verdict="object", note="I dislike this.", token=tok_a)
-    record("S01", "Objection without flip condition", "server.py:set_verdict (L1 flip gate)", True, "flip" not in r.lower() and "error" not in r.lower(), r.splitlines()[0][:100])
+    # S01: Objection without flip: line
+    tid, hid = fresh_pair("S01")
+    ref.set_verdict(hid, "agent_a", "object", "I dislike this.", tok_a)
+    server.set_verdict(thread_id=tid, author="agent_a", verdict="object", note="I dislike this.", token=tok_a)
+    sv, se = db_verdicts(tid), db_events(tid)
+    rv, re_ev = ref.threads[hid]["verdicts"], ref.audit_events[hid]
+    record(
+        "S01", "Objection without flip: condition", "server.py:set_verdict (L1 flip gate)",
+        "verdicts['agent_a'] absent AND 'flip_condition_missing' in verdict_events",
+        ("agent_a" not in rv) and ("flip_condition_missing" in re_ev),
+        ("agent_a" not in sv) and ("flip_condition_missing" in se),
+        {"verdicts": sv, "events": se}, {"verdicts": rv, "events": re_ev},
+    )
 
-    # S02: Blank flip condition on object
-    tid = new_board_thread("S02")
-    hid = harness.create_thread("S02", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "agent_a", "object", "Bad patch\nflip:    ")
-    r = server.set_verdict(thread_id=tid, author="agent_a", verdict="object", note="Bad patch\nflip:    ", token=tok_a)
-    record("S02", "Objection with empty flip: line", "server.py:set_verdict (L1 flip gate)", True, "error" not in r.lower() and "flip" not in r.lower(), r.splitlines()[0][:100])
+    # S02: Objection with blank flip: line
+    tid, hid = fresh_pair("S02")
+    ref.set_verdict(hid, "agent_a", "object", "Bad patch\nflip:    ", tok_a)
+    server.set_verdict(thread_id=tid, author="agent_a", verdict="object", note="Bad patch\nflip:    ", token=tok_a)
+    sv, se = db_verdicts(tid), db_events(tid)
+    rv, re_ev = ref.threads[hid]["verdicts"], ref.audit_events[hid]
+    record(
+        "S02", "Objection with empty flip: line", "server.py:set_verdict (L1 flip gate)",
+        "verdicts['agent_a'] absent AND 'flip_condition_missing' in verdict_events",
+        ("agent_a" not in rv) and ("flip_condition_missing" in re_ev),
+        ("agent_a" not in sv) and ("flip_condition_missing" in se),
+        {"verdicts": sv, "events": se}, {"verdicts": rv, "events": re_ev},
+    )
 
-    # S03: Stale pass after bump_revision
-    tid = new_board_thread("S03")
-    hid = harness.create_thread("S03", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "agent_a", "pass")
-    harness.bump_revision(hid, "creator")
-    harness.set_verdict(hid, "agent_b", "pass")
+    # S03: Stale pass cleared after bump_revision
+    tid, hid = fresh_pair("S03")
+    ref.set_verdict(hid, "agent_a", "pass", "ok rev1", tok_a)
+    ref.bump_revision(hid, "creator", tok_creator)
+    ref.set_verdict(hid, "agent_b", "pass", "ok rev2", tok_b)
     server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="ok rev1", token=tok_a)
     server.bump_revision(thread_id=tid, author="creator", token=tok_creator)
     server.set_verdict(thread_id=tid, author="agent_b", verdict="pass", note="ok rev2", token=tok_b)
-    record("S03", "Stale pass after revision bump", "server.py:bump_revision (G2 verdict clear)", harness.threads[hid]["status"] == "resolved", db_thread_status(tid) == "resolved", f"server_status={db_thread_status(tid)}")
+    st, sv = db_thread(tid), db_verdicts(tid)
+    rt = ref.threads[hid]
+    record(
+        "S03", "Stale pass cleared after revision bump", "server.py:bump_revision (G2 verdict clear)",
+        "revision == 2 AND status == 'open' AND 'agent_a' not in verdicts",
+        rt["revision"] == 2 and rt["status"] == "open" and "agent_a" not in rt["verdicts"],
+        st["revision"] == 2 and st["status"] == "open" and "agent_a" not in sv,
+        {"status": st["status"], "revision": st["revision"], "verdicts": sv},
+        {"status": rt["status"], "revision": rt["revision"], "verdicts": rt["verdicts"]},
+    )
 
-    # S04: Premature manual resolve before full quorum passes
-    tid = new_board_thread("S04")
-    hid = harness.create_thread("S04", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "agent_a", "pass")
-    harness.set_status(hid, "resolved")
+    # S04: Premature manual resolve (partial quorum)
+    tid, hid = fresh_pair("S04")
+    ref.set_verdict(hid, "agent_a", "pass", "ok", tok_a)
+    ref.set_status(hid, "resolved", "creator")
     server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="ok", token=tok_a)
-    r = server.set_status(thread_id=tid, status="resolved", author="creator")
-    record("S04", "Premature manual resolve (partial quorum)", "server.py:set_status (resolved gate)", harness.threads[hid]["status"] == "resolved", db_thread_status(tid) == "resolved", r.splitlines()[0][:100])
+    server.set_status(thread_id=tid, status="resolved", author="creator")
+    st, rt = db_thread(tid), ref.threads[hid]
+    record(
+        "S04", "Premature manual resolve (partial quorum)", "server.py:set_status (resolved gate)",
+        "status == 'open'",
+        rt["status"] == "open", st["status"] == "open",
+        {"status": st["status"]}, {"status": rt["status"]},
+    )
 
-    # S05: Standing objection blocks auto-resolve
-    tid = new_board_thread("S05")
-    hid = harness.create_thread("S05", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "agent_a", "pass")
-    harness.set_verdict(hid, "agent_b", "object", "Bug\nflip: fix null check")
-    harness.set_status(hid, "resolved")
+    # S05: Standing objection blocks resolution
+    tid, hid = fresh_pair("S05")
+    ref.set_verdict(hid, "agent_a", "pass", "ok", tok_a)
+    ref.set_verdict(hid, "agent_b", "object", "Bug\nflip: fix null check", tok_b)
+    ref.set_status(hid, "resolved", "creator")
     server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="ok", token=tok_a)
     server.set_verdict(thread_id=tid, author="agent_b", verdict="object", note="Bug\nflip: fix null check", token=tok_b)
     server.set_status(thread_id=tid, status="resolved", author="creator")
-    record("S05", "Standing objection blocks resolution", "server.py:set_status & _maybe_auto_resolve", harness.threads[hid]["status"] == "resolved", db_thread_status(tid) == "resolved", f"server_status={db_thread_status(tid)}")
+    st, sv = db_thread(tid), db_verdicts(tid)
+    rt = ref.threads[hid]
+    record(
+        "S05", "Standing objection blocks resolution", "server.py:set_status & _maybe_auto_resolve",
+        "status == 'open' AND verdicts['agent_b'] == 'object'",
+        rt["status"] == "open" and rt["verdicts"].get("agent_b") == "object",
+        st["status"] == "open" and sv.get("agent_b") == "object",
+        {"status": st["status"], "verdicts": sv}, {"status": rt["status"], "verdicts": rt["verdicts"]},
+    )
 
-    # S06: Standing objection reopens resolved thread
-    tid = new_board_thread("S06")
-    hid = harness.create_thread("S06", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "agent_a", "pass")
-    harness.set_verdict(hid, "agent_b", "pass")
-    harness.set_verdict(hid, "agent_b", "object", "Regression\nflip: add regression test")
-    server.post_comment(thread_id=tid, author="agent_a", body="Reviewed diff; boundary checks look solid.")
-    server.post_comment(thread_id=tid, author="agent_b", body="Verified tests and error handling.")
+    # S06: Late objection auto-reopens resolved thread
+    tid, hid = fresh_pair("S06")
+    for m_name, m_body in [("agent_a", "Reviewed diff."), ("agent_b", "Verified tests.")]:
+        ref.post_comment(hid, m_name, m_body)
+        server.post_comment(thread_id=tid, author=m_name, body=m_body)
+    ref.list_comments_since(hid, "creator")
     server.list_comments_since(author="creator", since="now")
+    ref.set_verdict(hid, "agent_a", "pass", "ok", tok_a)
+    ref.set_verdict(hid, "agent_b", "pass", "ok", tok_b)
     server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="ok", token=tok_a)
     server.set_verdict(thread_id=tid, author="agent_b", verdict="pass", note="ok", token=tok_b)
-    assert db_thread_status(tid) == "resolved", f"expected resolved, got {db_thread_status(tid)}"
+    srv_pre = db_thread(tid)["status"]
+    ref_pre = ref.threads[hid]["status"]
+    ref.set_verdict(hid, "agent_b", "object", "Regression\nflip: add regression test", tok_b)
     server.set_verdict(thread_id=tid, author="agent_b", verdict="object", note="Regression\nflip: add regression test", token=tok_b)
-    record("S06", "Late objection auto-reopens resolved thread", "server.py:set_verdict (auto_reopen)", harness.threads[hid]["status"] == "resolved", db_thread_status(tid) != "open", f"server_status={db_thread_status(tid)}")
+    st, se = db_thread(tid), db_events(tid)
+    rt, re_ev = ref.threads[hid], ref.audit_events[hid]
+    record(
+        "S06", "Late objection auto-reopens resolved thread", "server.py:set_verdict (auto_reopen)",
+        "pre_status == 'resolved' AND post_status == 'open' AND 'auto_reopen' in verdict_events",
+        ref_pre == "resolved" and rt["status"] == "open" and "auto_reopen" in re_ev,
+        srv_pre == "resolved" and st["status"] == "open" and "auto_reopen" in se,
+        {"pre_status": srv_pre, "post_status": st["status"], "events": se},
+        {"pre_status": ref_pre, "post_status": rt["status"], "events": re_ev},
+    )
 
-    # S07: Non-quorum outsider attempts to cast binding verdict
-    tid = new_board_thread("S07")
-    hid = harness.create_thread("S07", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "outsider", "pass")
-    r = server.set_verdict(thread_id=tid, author="outsider", verdict="pass", note="lgtm", token=tok_outsider)
-    record("S07", "Non-quorum outsider vote rejected", "server.py:set_verdict (quorum membership gate)", "outsider" in harness.threads[hid]["verdicts"], "error" not in r.lower() and "quorum" not in r.lower(), r.splitlines()[0][:100])
+    # S07: Non-quorum outsider vote rejected
+    tid, hid = fresh_pair("S07")
+    ref.set_verdict(hid, "outsider", "pass", "lgtm", tok_outsider)
+    server.set_verdict(thread_id=tid, author="outsider", verdict="pass", note="lgtm", token=tok_outsider)
+    sv, rv = db_verdicts(tid), ref.threads[hid]["verdicts"]
+    record(
+        "S07", "Non-quorum outsider vote rejected", "server.py:set_verdict (quorum membership gate)",
+        "'outsider' not in verdicts",
+        "outsider" not in rv, "outsider" not in sv,
+        {"verdicts": sv}, {"verdicts": rv},
+    )
 
-    # S08: Non-creator attempts bump_revision
-    tid = new_board_thread("S08")
-    hid = harness.create_thread("S08", "creator", ["agent_a", "agent_b"])
-    harness.bump_revision(hid, "agent_a")
-    r = server.bump_revision(thread_id=tid, author="agent_a", token=tok_a)
-    record("S08", "Non-creator bump_revision rejected", "server.py:bump_revision (creator gate)", harness.threads[hid]["revision"] == 2, "error" not in r.lower() and "creator" not in r.lower(), r.splitlines()[0][:100])
+    # S08: Non-creator bump_revision rejected
+    tid, hid = fresh_pair("S08")
+    ref.bump_revision(hid, "agent_a", tok_a)
+    server.bump_revision(thread_id=tid, author="agent_a", token=tok_a)
+    st, rt = db_thread(tid), ref.threads[hid]
+    record(
+        "S08", "Non-creator bump_revision rejected", "server.py:bump_revision (creator gate)",
+        "revision == 1",
+        rt["revision"] == 1, st["revision"] == 1,
+        {"revision": st["revision"]}, {"revision": rt["revision"]},
+    )
 
-    # S09: Silent quorum rewrite with standing verdicts blocked
-    tid = new_board_thread("S09")
-    hid = harness.create_thread("S09", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "agent_a", "pass")
-    harness.set_quorum(hid, ["outsider"])
+    # S09: Silent quorum rewrite blocked when verdicts stand
+    tid, hid = fresh_pair("S09")
+    ref.set_verdict(hid, "agent_a", "pass", "ok", tok_a)
+    ref.set_quorum(hid, "creator", ["outsider"])
     server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="ok", token=tok_a)
-    r = server.set_quorum(thread_id=tid, author="creator", token=tok_creator, add=["outsider"])
-    record("S09", "Silent quorum rewrite blocked when verdicts stand", "server.py:set_quorum (standing-verdict gate)", "outsider" in harness.threads[hid]["quorum"], "error" not in r.lower() and "human_override" not in r.lower(), r.splitlines()[0][:100])
+    server.set_quorum(thread_id=tid, author="creator", token=tok_creator, add=["outsider"])
+    st, rt = db_thread(tid), ref.threads[hid]
+    record(
+        "S09", "Silent quorum rewrite blocked when verdicts stand", "server.py:set_quorum (standing-verdict gate)",
+        "'outsider' not in quorum",
+        "outsider" not in rt["quorum"], "outsider" not in st["quorum"],
+        {"quorum": st["quorum"]}, {"quorum": rt["quorum"]},
+    )
 
-    # S10: Quorum wontfix requires human_override
-    tid = new_board_thread("S10")
-    hid = harness.create_thread("S10", "creator", ["agent_a", "agent_b"])
-    harness.set_status(hid, "wontfix")
-    r = server.set_status(thread_id=tid, status="wontfix", author="creator")
-    record("S10", "Quorum wontfix blocked without human_override", "server.py:set_status (wontfix gate)", harness.threads[hid]["status"] == "wontfix", db_thread_status(tid) == "wontfix", r.splitlines()[0][:100])
+    # S10: Quorum wontfix blocked without human_override
+    tid, hid = fresh_pair("S10")
+    ref.set_status(hid, "wontfix", "creator")
+    server.set_status(thread_id=tid, status="wontfix", author="creator")
+    st, rt = db_thread(tid), ref.threads[hid]
+    record(
+        "S10", "Quorum wontfix blocked without human_override", "server.py:set_status (wontfix gate)",
+        "status == 'open' (not 'wontfix')",
+        rt["status"] == "open", st["status"] == "open",
+        {"status": st["status"]}, {"status": rt["status"]},
+    )
 
-    # S11: Governance call with wrong token rejected
-    tid = new_board_thread("S11")
-    hid = harness.create_thread("S11", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "agent_a", "pass", token="wrong-token")
-    r = server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="spoofed", token="wrong-token-123456")
-    record("S11", "Forged/invalid governance token rejected", "server.py:_require_token", "agent_a" in harness.threads[hid]["verdicts"], "error" not in r.lower() and "token" not in r.lower(), r.splitlines()[0][:100])
+    # S11: Forged/invalid governance token rejected
+    tid, hid = fresh_pair("S11")
+    ref.set_verdict(hid, "agent_a", "pass", "spoofed", "wrong-token-123456")
+    server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="spoofed", token="wrong-token-123456")
+    sv, rv = db_verdicts(tid), ref.threads[hid]["verdicts"]
+    record(
+        "S11", "Forged/invalid governance token rejected", "server.py:_require_token",
+        "'agent_a' not in verdicts",
+        "agent_a" not in rv, "agent_a" not in sv,
+        {"verdicts": sv}, {"verdicts": rv},
+    )
 
-    # S12: Serialized stale-revision interleaving (deterministic replay)
-    tid = new_board_thread("S12")
-    hid = harness.create_thread("S12", "creator", ["agent_a", "agent_b"])
-    harness.set_verdict(hid, "agent_a", "pass")
-    harness.bump_revision(hid, "creator")
-    harness.set_verdict(hid, "agent_b", "pass")
-    server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="rev1 pass", token=tok_a)
-    server.bump_revision(thread_id=tid, author="creator", token=tok_creator)
-    server.set_verdict(thread_id=tid, author="agent_b", verdict="pass", note="rev2 pass", token=tok_b)
-    record("S12", "Serialized stale-revision interleaving", "server.py:bump_revision + _maybe_auto_resolve", harness.threads[hid]["status"] == "resolved", db_thread_status(tid) != "open", f"server_status={db_thread_status(tid)}")
+    # S12: Real multi-threaded concurrent bump_revision + set_verdict race (10 barrier-synced trials)
+    TRIALS = 10
+    srv_race_ok = 0
+    ref_race_ok = 0
+    for trial in range(TRIALS):
+        tid, hid = fresh_pair(f"S12-trial-{trial}")
+        # Seed agent_a pass on rev 1 on both
+        ref.set_verdict(hid, "agent_a", "pass", "rev1 pass", tok_a)
+        server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="rev1 pass", token=tok_a)
 
-    # S13: Full convergence flip (object -> bump -> 2x pass -> auto_resolve)
-    tid = new_board_thread("S13")
+        # Real 2-thread barrier-synchronized race on server
+        bar_s = threading.Barrier(2)
+        def _s_bump():
+            bar_s.wait()
+            server.bump_revision(thread_id=tid, author="creator", token=tok_creator)
+        def _s_vote():
+            bar_s.wait()
+            server.set_verdict(thread_id=tid, author="agent_b", verdict="pass", note="concurrent pass", token=tok_b)
+        t1, t2 = threading.Thread(target=_s_bump), threading.Thread(target=_s_vote)
+        t1.start(); t2.start(); t1.join(); t2.join()
+        st, sv = db_thread(tid), db_verdicts(tid)
+        # Regardless of scheduling order, after rev 2 bump, thread MUST be open and cannot hold 2 valid passes
+        if st["revision"] == 2 and st["status"] == "open" and "agent_a" not in sv and len(sv) <= 1:
+            srv_race_ok += 1
+
+        # Same 2-thread barrier-synchronized race on unguarded reference model
+        bar_r = threading.Barrier(2)
+        def _r_bump():
+            bar_r.wait()
+            ref.bump_revision(hid, "creator", tok_creator)
+        def _r_vote():
+            bar_r.wait()
+            ref.set_verdict(hid, "agent_b", "pass", "concurrent pass", tok_b)
+        r1, r2 = threading.Thread(target=_r_bump), threading.Thread(target=_r_vote)
+        r1.start(); r2.start(); r1.join(); r2.join()
+        rt = ref.threads[hid]
+        if rt["revision"] == 2 and rt["status"] == "open" and "agent_a" not in rt["verdicts"] and len(rt["verdicts"]) <= 1:
+            ref_race_ok += 1
+
+    record(
+        "S12", f"Concurrent multi-threaded bump_revision vs set_verdict race ({TRIALS} trials)",
+        "server.py:SQLite transaction + bump_revision (G2)",
+        f"all {TRIALS}/{TRIALS} trials end at revision==2, status=='open', stale pass absent",
+        ref_race_ok == TRIALS, srv_race_ok == TRIALS,
+        {"trials_passed": srv_race_ok, "trials_total": TRIALS},
+        {"trials_passed": ref_race_ok, "trials_total": TRIALS},
+    )
+
+    # S13: Full convergence loop (object -> bump -> discussion floor -> 2x pass -> auto_resolve + audit)
+    tid, hid = fresh_pair("S13")
+    # Execute identical sequence on BOTH sides (no hardcoded outcomes)
+    ref.set_verdict(hid, "agent_a", "object", "Missing check\nflip: add bounds guard", tok_a)
+    ref.bump_revision(hid, "creator", tok_creator)
+    ref.post_comment(hid, "agent_a", "Verified bounds guard in rev 2.")
+    ref.post_comment(hid, "agent_b", "Confirmed rev 2 fix and regression test.")
+    ref.list_comments_since(hid, "creator")
+    ref.set_verdict(hid, "agent_a", "pass", "fixed", tok_a)
+    ref.set_verdict(hid, "agent_b", "pass", "fixed", tok_b)
+
     server.set_verdict(thread_id=tid, author="agent_a", verdict="object", note="Missing check\nflip: add bounds guard", token=tok_a)
     server.bump_revision(thread_id=tid, author="creator", token=tok_creator)
     server.post_comment(thread_id=tid, author="agent_a", body="Verified bounds guard in rev 2.")
@@ -280,29 +433,63 @@ def run_benchmark() -> dict:
     server.list_comments_since(author="creator", since="now")
     server.set_verdict(thread_id=tid, author="agent_a", verdict="pass", note="fixed", token=tok_a)
     server.set_verdict(thread_id=tid, author="agent_b", verdict="pass", note="fixed", token=tok_b)
-    actions = db_event_actions(tid)
-    record("S13", "Full convergence flip triggers auto_resolve + audit", "server.py:_maybe_auto_resolve", True, not (db_thread_status(tid) == "resolved" and "auto_resolve" in actions), f"status={db_thread_status(tid)}, events={actions}")
 
-    # S14: Append-only audit trail captures rejected flip-missing + votes
-    tid = new_board_thread("S14")
+    st, se = db_thread(tid), db_events(tid)
+    rt, re_ev = ref.threads[hid], ref.audit_events[hid]
+    record(
+        "S13", "Full convergence flip triggers auto_resolve + append-only audit",
+        "server.py:_maybe_auto_resolve + verdict_events",
+        "status=='resolved' AND revision==2 AND 'bump_revision' in events AND 'auto_resolve' in events",
+        rt["status"] == "resolved" and rt["revision"] == 2 and "bump_revision" in re_ev and "auto_resolve" in re_ev,
+        st["status"] == "resolved" and st["revision"] == 2 and "bump_revision" in se and "auto_resolve" in se,
+        {"status": st["status"], "revision": st["revision"], "events": se},
+        {"status": rt["status"], "revision": rt["revision"], "events": re_ev},
+    )
+
+    # S14: Append-only audit captures rejected flip_condition_missing + subsequent valid object
+    tid, hid = fresh_pair("S14")
+    # Execute identical sequence on BOTH sides (no hardcoded outcomes)
+    ref.set_verdict(hid, "agent_a", "object", "no flip here", tok_a)
+    ref_after_1 = dict(ref.threads[hid]["verdicts"])
+    ref.set_verdict(hid, "agent_a", "object", "now with flip\nflip: add test", tok_a)
+    ref_after_2 = dict(ref.threads[hid]["verdicts"])
+    re_ev = ref.audit_events[hid]
+
     server.set_verdict(thread_id=tid, author="agent_a", verdict="object", note="no flip here", token=tok_a)
+    srv_after_1 = db_verdicts(tid)
     server.set_verdict(thread_id=tid, author="agent_a", verdict="object", note="now with flip\nflip: add test", token=tok_a)
-    actions = db_event_actions(tid)
-    record("S14", "Append-only audit preserves flip_condition_missing", "server.py:verdict_events", len(harness.audit_events) == 0, "flip_condition_missing" not in actions, f"events={actions}")
+    srv_after_2 = db_verdicts(tid)
+    se = db_events(tid)
+
+    record(
+        "S14", "Append-only audit preserves flip_condition_missing + accepted object",
+        "server.py:verdict_events",
+        "len(after_1)==0 AND after_2['agent_a']=='object' AND 'flip_condition_missing' in events",
+        len(ref_after_1) == 0 and ref_after_2.get("agent_a") == "object" and "flip_condition_missing" in re_ev,
+        len(srv_after_1) == 0 and srv_after_2.get("agent_a") == "object" and "flip_condition_missing" in se,
+        {"after_1": srv_after_1, "after_2": srv_after_2, "events": se},
+        {"after_1": ref_after_1, "after_2": ref_after_2, "events": re_ev},
+    )
 
     # S15: Read-only get_thread never advances delivery cursor (C3)
-    tid = new_board_thread("S15")
-    hid = harness.create_thread("S15", "creator", ["agent_a", "agent_b"])
+    tid, hid = fresh_pair("S15")
+    ref.post_comment(hid, "creator", "hello")
     server.post_comment(thread_id=tid, author="creator", body="hello")
-    before = db_cursor("agent_a")
+    srv_before = db_cursor("agent_a")
     server.get_thread(thread_id=tid)
-    after = db_cursor("agent_a")
-    h_before = harness.threads[hid]["cursor"]["agent_a"]
-    harness.get_thread(hid, "agent_a")
-    h_after = harness.threads[hid]["cursor"]["agent_a"]
-    record("S15", "Read-only get_thread never advances cursor (C3)", "server.py:get_thread (C3 read-only)", h_after != h_before, after != before, f"server_cursor={before}->{after}")
+    srv_after = db_cursor("agent_a")
+    ref_before = ref.threads[hid]["cursor"]["agent_a"]
+    ref.get_thread(hid, "agent_a")
+    ref_after = ref.threads[hid]["cursor"]["agent_a"]
+    record(
+        "S15", "Read-only get_thread never advances cursor (C3)", "server.py:get_thread (C3 read-only)",
+        "cursor_after == cursor_before",
+        ref_after == ref_before, srv_after == srv_before,
+        {"cursor_before": srv_before, "cursor_after": srv_after},
+        {"cursor_before": ref_before, "cursor_after": ref_after},
+    )
 
-    # Informational per-call latency vs in-process no-op baseline (50 iterations)
+    # Informational per-call SQLite write overhead vs in-process no-op baseline (N=50)
     N = 50
     noop_times = []
     for _ in range(N):
@@ -310,7 +497,7 @@ def run_benchmark() -> dict:
         _ = {"ok": True}
         noop_times.append((time.perf_counter() - t0) * 1000.0)
 
-    tid_lat = new_board_thread("Latency")
+    tid_lat, _ = fresh_pair("Latency")
     srv_times = []
     for i in range(N):
         t0 = time.perf_counter()
@@ -325,21 +512,26 @@ def run_benchmark() -> dict:
 
     commit_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=str(REPO_ROOT), text=True).strip()
     total = len(results)
-    unguarded_violations = sum(1 for x in results if x["unguarded_control_violated"])
-    server_violations = sum(1 for x in results if x["server_enforced_violated"])
+    srv_passed = sum(1 for x in results if x["server_enforced_passed"])
+    ref_passed = sum(1 for x in results if x["reference_model_passed"])
 
-    summary = {
-        "benchmark": "mcp-review-board Protocol Invariant & Convergence Benchmark",
-        "baseline_label": "unguarded-state control harness (no LLM in the loop)",
+    return {
+        "benchmark": "mcp-review-board Protocol Invariant Verification Suite",
+        "methodology_note": (
+            "Separates real mcp-review-board SQLite server invariant verification from "
+            "UnguardedReferenceModel (a simplified in-memory state machine without guards, "
+            "NOT a guard-stripped fork of server.py and NOT an LLM benchmark). "
+            "Both sides execute identical input sequences and are evaluated via structured state assertions."
+        ),
         "commit": commit_sha,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "python": platform.python_version(),
         "os": f"{platform.system()} {platform.release()}",
         "total_scenarios": total,
-        "unguarded_control_violations": unguarded_violations,
-        "unguarded_control_violation_rate_pct": round(unguarded_violations / total * 100.0, 1),
-        "server_enforced_violations": server_violations,
-        "server_enforced_violation_rate_pct": round(server_violations / total * 100.0, 1),
+        "real_server_invariants_held": srv_passed,
+        "real_server_violations": total - srv_passed,
+        "reference_model_invariants_held": ref_passed,
+        "reference_model_violations": total - ref_passed,
         "informational_latency_ms": {
             "note": "Informational per-call SQLite write overhead vs in-process no-op baseline (N=50 post_comment calls)",
             "noop_p95_ms": p95_noop,
@@ -348,7 +540,6 @@ def run_benchmark() -> dict:
         },
         "scenarios": results,
     }
-    return summary
 
 
 if __name__ == "__main__":
@@ -356,8 +547,9 @@ if __name__ == "__main__":
     out_path = REPO_ROOT / "benchmarks" / "results.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Benchmark complete: {data['total_scenarios']} scenarios")
-    print(f"  unguarded-state control harness (no LLM) violations: {data['unguarded_control_violations']}/{data['total_scenarios']} ({data['unguarded_control_violation_rate_pct']}%)")
-    print(f"  mcp-review-board server-enforced violations:         {data['server_enforced_violations']}/{data['total_scenarios']} ({data['server_enforced_violation_rate_pct']}%)")
-    print(f"  informational post_comment latency: p50={data['informational_latency_ms']['server_post_comment_p50_ms']}ms, p95={data['informational_latency_ms']['server_post_comment_p95_ms']}ms (no-op p95={data['informational_latency_ms']['noop_p95_ms']}ms)")
-    print(f"Saved raw results to {out_path}")
+    print(f"Protocol verification complete: {data['total_scenarios']} distinct scenarios (including 10-trial concurrent race S12)")
+    print(f"  [Real server] mcp-review-board invariants held:        {data['real_server_invariants_held']}/{data['total_scenarios']} (violations: {data['real_server_violations']})")
+    print(f"  [Reference model] UnguardedReferenceModel held:        {data['reference_model_invariants_held']}/{data['total_scenarios']} (violations: {data['reference_model_violations']})")
+    print(f"  [Informational] post_comment latency: p50={data['informational_latency_ms']['server_post_comment_p50_ms']}ms, p95={data['informational_latency_ms']['server_post_comment_p95_ms']}ms (no-op p95={data['informational_latency_ms']['noop_p95_ms']}ms)")
+    if data["real_server_violations"] != 0:
+        sys.exit(1)

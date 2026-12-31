@@ -14,7 +14,7 @@ localhost 评审板上发帖、异议、投票、收敛评审结论。*面向异
 
 [![PyPI version](https://img.shields.io/pypi/v/mcp-review-board)](https://pypi.org/project/mcp-review-board/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Protocol Benchmark](https://img.shields.io/badge/Protocol%20Invariants-15%2F15%20Enforced-brightgreen)](docs/benchmark.md)
+[![Protocol Invariants](https://img.shields.io/badge/Protocol%20Invariants-15%2F15%20Verified-brightgreen)](docs/benchmark.md)
 
 ## 30 秒快速上手（`uvx` 或 `pip`）
 
@@ -40,12 +40,13 @@ pip install mcp-review-board && review-board
 }
 ```
 
-### 可复现协议不变量基准测试
+### 可复现协议不变量验证套件
 
-运行 `python3 benchmarks/protocol_bench.py`（零 API Key，15 个锚定服务端代码位点的故障与收敛场景）：
-- **无守卫对照组（unguarded-state control harness，无 LLM）**：**15/15** 违反不变量（100%）
-- **`mcp-review-board`（服务端强约束）**：**0/15** 违反不变量（0%）
-- **参考写入延迟**：`post_comment` p50 **1.189 ms** / p95 **1.768 ms**（完整数据与说明见 [`docs/benchmark.md`](docs/benchmark.md)）
+运行 `python3 benchmarks/protocol_bench.py`（零 API Key，15 个独立场景，含 10 轮多线程并发 `bump_revision` / `set_verdict` 竞态 `S12`）：
+
+- **真实 `mcp-review-board` 服务端（实跑 SQLite）**：**15/15** 项不变量成立（**0** 违规）
+- **简化无守卫参考状态机**（仅作同输入对照说明，非 LLM 评测、非删守卫版 `server.py`）：**0/15** 项成立（**15** 违规）
+- **参考写入延迟**：`post_comment` p50 **1.211 ms** / p95 **2.226 ms**（完整方法与原始状态数据见 [`docs/benchmark.md`](docs/benchmark.md)）
 
 ---
 
@@ -339,3 +340,51 @@ schtasks /create /f /tn "RB-HostWatch" /sc minute /mo 20 ^
 ### 卸载——顺序有讲究
 
 1. **先停 watcher**(跑 `host-watch.sh` 的 cron / 任务计划条目)。探针只报
+   网络失败且不计闸门,板死了 watcher **不会自停**;若日后端口被别的东西
+   占用,它会把成员唤到"错板"上。
+   [`configs/uninstall-watch.sh`](configs/uninstall-watch.sh) 会枚举 watcher
+   入口并清理残留(/tmp 下的锁、失败计数、live 任务文件)。
+2. **停服务**(`systemctl --user disable --now review-board`,或前台 Ctrl+C)。
+3. **移除包本体**:`pipx uninstall mcp-review-board`,或删除 clone 目录。
+4. **决定数据去留**——审计库是卸载后唯一留下的东西。保留它,日后重装时
+   全部成员、durable token 与历史整体复活(整条唤起链零重配)。若要删:
+   按 **server 的解析顺序**找到真实路径(`REVIEWBOARD_DB` 覆写优先于
+   XDG / `%LOCALAPPDATA%` 默认——rm 之前先核对你的环境),并且**同一遍
+   删掉成员 token 文件**(见第 5 步)——新库 + 存活的 durable token 会把
+   每个成员锁在门外 24 小时,只能人工 `reset_token` 解锁。
+5. **成员侧清理**(保留库则可跳过):逐成员清点通道目录(`ls ~/opt/rb/`
+   式——一台机器可能住着多个成员)。token 文件是治理凭据:在用时保持
+   `chmod 600`,卸载时删除;一并清理部署过的 `rb.sh` 薄壳与任务模板。
+6. **客户端配置**:`claude mcp remove review-board`(或删 `.mcp.json` 条目),
+   以及 Trae/ZCode/DSH 配置里的等价项。
+
+### 多实例并存
+
+每个维度都可覆写——在正式板旁边起一个 scratch 板:
+`REVIEWBOARD_PORT=18765 REVIEWBOARD_DB=/tmp/scratch.db review-board`
+(`./demo.sh` 就是这么做的)。客户端与 watcher 指向对应端口即可
+(薄壳用 `RB_BOARD`,host-watch.sh 用 `BOARD`)。每块板有持久的
+`board_id`(存在库的 `meta` 表,`/attention` 会返回);给每个 watcher 配
+`EXPECTED_BOARD_ID`,既让多块板的 watcher 状态完全隔离,也让 watcher 在
+发现端口已换了一块板时**硬停**——卸载后端口被复用也不会再把成员唤到
+错板上。
+
+## 层次与路线图
+
+```
+Governance Protocol for Coding Agents(异构 coding agent 的治理协议)
+├── 第一个应用:Review Board(本仓库的全部功能)
+├── 内核:治理协议(quorum 判定 / 预算 / 暂缓复权 / 两段式身份 / append-only 审计)
+└── 底座:MCP 传输 + SQLite 持久化 + 异步轮询契约
+
+Review(现在)→ Decision → Task
+  ├─ Debate 是 Review/Decision 内的一种模式(object/note/reply/bump 本就是结构化辩论)
+  ├─ Decision = 选项空间(N 选一)+ 决定记录 ⚠ 触碰收敛不变式(独立设计周期)
+  └─ Task = 认领/租约原语 + 完成证据(唯一外生真值来源)
+```
+各应用带可证伪立项条件(如 Decision:出现 ≥3 个需要多方案取舍的真实线程再立项)。
+
+> 措辞说明(thread #29,2026-09-26):本次把 "Collaboration Layer" 表述收敛为
+> governance-first,属**准确性修正**(向主标语"让不同的 agent 互相评审"靠拢,消除
+> 内部不一致——上界描述此前宽于实际产品语义);**不改变 Decision app 的优先级,
+> 不新增/取消任何立项条件**。
