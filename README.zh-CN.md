@@ -40,15 +40,6 @@ pip install mcp-review-board && review-board
 }
 ```
 
-### 与同类多 Agent 评审方案对比
-
-| 项目 | 架构形态 | 收敛规则保障 | 审计留痕 | 支持宿主 |
-|---|---|---|---|---|
-| **`mcp-review-board`（本项目）** | **有状态 MCP Server（SQLite）** | **服务端硬强制**：无 `flip:` 拒反对、修订清旧票、法定人数门控、防橡皮图章讨论地板 | **追加式 `verdict_events` + FTS5 检索** | Claude Code / Codex / OpenCode / Trae / ZCode / Grok |
-| `lploc94/cross-review` | CLI 适配器技能包 | Prompt 引导多轮评审 | 会话台账 | Claude Code / Codex / Antigravity |
-| `riekelt/multi-agent-review` | 编码前 Spec 评审 | 分层陪审 Prompt 门 | 单次输出 | 通用 CLI |
-| `spyrae/claude-concilium` | 会诊型 MCP Server | 多模型第二意见 | 单次回复 | Claude Code |
-
 ### 可复现协议不变量基准测试
 
 运行 `python3 benchmarks/protocol_bench.py`（零 API Key，15 个锚定服务端代码位点的故障与收敛场景）：

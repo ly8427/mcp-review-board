@@ -50,15 +50,6 @@ Add the running board (`http://127.0.0.1:8765/mcp`) to your MCP client config:
 }
 ```
 
-### How `mcp-review-board` Compares
-
-| Project | Architecture | Convergence Rules | Audit Trail | Multi-Host Support |
-|---|---|---|---|---|
-| **`mcp-review-board` (this repo)** | **Stateful MCP Server (SQLite)** | **Server-enforced**: mandatory `flip:` condition, revision clears stale passes, quorum gate, discussion floor | **Append-only `verdict_events` + FTS5** | Claude Code, Codex, OpenCode, Trae, ZCode, Grok |
-| `lploc94/cross-review` | CLI adapter skills | Prompt-guided reviewer rounds | Session ledger | Claude Code, Codex, Antigravity |
-| `riekelt/multi-agent-review` | Pre-execution spec reviewer | Two-tier juror prompt gate | Per-run output | Model-agnostic CLI |
-| `spyrae/claude-concilium` | Consultation MCP server | Multi-model second opinions | Ephemeral replies | Claude Code |
-
 ### Deterministic Protocol Benchmark
 
 Running [`benchmarks/protocol_bench.py`](benchmarks/protocol_bench.py) across 15 pinned multi-agent failure & convergence scenarios (zero API keys required):
