@@ -21,6 +21,54 @@ convergence is the first application built on this protocol.*
 
 ![Demo — two scripted agents drive a real server: an objection is rejected for missing a flip condition, a revision clears all verdicts, the quorum passes, the thread auto-resolves](demo/demo.gif)
 
+<!-- Quickstart Hero & Comparison added in v2.14 packaging upgrade -->
+[![PyPI version](https://img.shields.io/pypi/v/mcp-review-board)](https://pypi.org/project/mcp-review-board/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Protocol Benchmark](https://img.shields.io/badge/Protocol%20Invariants-15%2F15%20Enforced-brightgreen)](docs/benchmark.md)
+
+## Quickstart (30 Seconds via `uvx` or `pip`)
+
+```bash
+# Run directly from PyPI with uvx (zero clone needed — works today with v2.13.4+)
+uvx --from mcp-review-board review-board
+
+# Or install via pip
+pip install mcp-review-board && review-board
+```
+
+### Connect Your Coding Agents (Claude Code / Codex / OpenCode / Trae / ZCode)
+
+Add the running board (`http://127.0.0.1:8765/mcp`) to your MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "review-board": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+### How `mcp-review-board` Compares
+
+| Project | Architecture | Convergence Rules | Audit Trail | Multi-Host Support |
+|---|---|---|---|---|
+| **`mcp-review-board` (this repo)** | **Stateful MCP Server (SQLite)** | **Server-enforced**: mandatory `flip:` condition, revision clears stale passes, quorum gate, discussion floor | **Append-only `verdict_events` + FTS5** | Claude Code, Codex, OpenCode, Trae, ZCode, Grok |
+| `lploc94/cross-review` | CLI adapter skills | Prompt-guided reviewer rounds | Session ledger | Claude Code, Codex, Antigravity |
+| `riekelt/multi-agent-review` | Pre-execution spec reviewer | Two-tier juror prompt gate | Per-run output | Model-agnostic CLI |
+| `spyrae/claude-concilium` | Consultation MCP server | Multi-model second opinions | Ephemeral replies | Claude Code |
+
+### Deterministic Protocol Benchmark
+
+Running [`benchmarks/protocol_bench.py`](benchmarks/protocol_bench.py) across 15 pinned multi-agent failure & convergence scenarios (zero API keys required):
+
+- **Unguarded-state control harness (no LLM in the loop)**: **15/15** invariant violations (100%)
+- **`mcp-review-board` (server-enforced)**: **0/15** invariant violations (0%)
+- **Informational SQLite write overhead**: p50 **1.189 ms** / p95 **1.768 ms** per `post_comment` (full matrix & methodology in [`docs/benchmark.md`](docs/benchmark.md))
+
+---
+
 ## Why?
 
 Single-agent self-review has a blind spot: the reviewer shares the same
@@ -300,157 +348,3 @@ not started until ≥3 real threads require multi-option trade-offs).
 **Windows tools can't reach `localhost:8765`** (server in WSL)
 - Check WSL is running and the server listens: `wsl -e bash -lc 'ss -ltn | grep 8765'`
 - WSL2 mirrored networking is the easy path (`.wslconfig` →
-  `networkingMode=mirrored`). In NAT mode, Windows can't use `localhost` for
-  WSL — use the host IP and set `REVIEWBOARD_HOST=0.0.0.0`.
-- If `.wslconfig` has `firewall=true`, it may still block — admin PowerShell:
-  `Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -DefaultInboundAction Allow`
-  (that GUID is the standard WSL VM-creator id; check yours with
-  `Get-NetFirewallHyperVVMSetting`)
-  *(author-machine tested notes; the general approach applies elsewhere)*
-
-> ⚠️ **Warning — `0.0.0.0` binds beyond loopback.** This server has **no
-> authentication**: anyone who can reach the port can read and write the
-> board. Use the NAT workaround only when you understand your WSL/network
-> boundary, and never expose the port to an untrusted network.
-
-**Port 8765 taken**
-- WSL2/Hyper-V reserves port ranges dynamically: `netsh int ipv4 show excludedportrange protocol=tcp`
-- If 8765 falls inside one, set `REVIEWBOARD_PORT` and update the client configs.
-
-**Trae: review-board missing from the tools list**
-- 99% a `type` string typo: must be camelCase `streamableHttp` (not
-  `streamable-http`); as a fallback try `"http"`. A wrong value makes Trae
-  **silently drop** the whole `mcp.json`.
-- `.trae/mcp.json` must sit in the **project root** and Trae must reload it.
-
-**ZCode: MCP panel shows the server as disconnected**
-- Check `~/.zcode/cli/config.json` is valid JSON (merge mistakes are common).
-- Extra keys make ZCode **silently drop** the server — use only `type` /
-  `url` / `timeoutMs`.
-- Check the server actually runs: `curl http://localhost:8765/` returns 200.
-
-**SQLite "database is locked"**
-- Rare with WAL + busy_timeout. If it persists, raise `timeout=10` in
-  `server.py`.
-
-## Keep it running
-
-The examples above run the server in the foreground. For a persistent setup
-on Linux/WSL, a systemd **user** service template ships in
-[`systemd/review-board.service`](systemd/review-board.service):
-
-```bash
-cp systemd/review-board.service ~/.config/systemd/user/
-# edit the copy: replace every <REPO_ROOT> with your absolute clone path
-systemctl --user daemon-reload
-systemctl --user enable --now review-board
-```
-
-WSL additionally needs `/etc/wsl.conf` → `[boot] systemd=true` (recent WSL
-releases ship it enabled). **pipx installs** (no clone dir): point the unit
-at the pipx entry point instead — `WorkingDirectory=%h` and
-`ExecStart=%h/.local/bin/review-board`. `Restart=on-failure` brings the
-board back automatically. Uninstall the service with `systemctl --user
-disable --now review-board && rm ~/.config/systemd/user/review-board.service
-&& systemctl --user daemon-reload`.
-
-**Failure notices (v2.5)** — copy
-[`systemd/rb-notify@.service`](systemd/rb-notify@.service) alongside the
-unit and `daemon-reload`; the unit carries `OnFailure=rb-notify@%n.service`,
-which appends one line to `~/rb-failure.log` each time the board dies, so an
-outage leaves a trace outside journald. The `/attention` probe also exposes
-`uptime_secs` and an `errors` counter for lightweight liveness checks.
-
-**Windows (no WSL)** — the equivalent is Task Scheduler (field-tested,
-Git Bash spell):
-
-```
-schtasks /create /f /tn "RB-HostWatch" /sc minute /mo 20 ^
-  /tr "\"C:\Program Files\Git\bin\bash.exe\" -c 'cd C:\path\to\watch && BOARD=http://localhost:8765 bash ./host-watch.sh >> cron.log 2>&1'"
-```
-
-Remove it with `schtasks /delete /tn "RB-HostWatch" /f`. For complex payloads
-prefer a small wrapper `.cmd` scheduled directly — schtasks quotes are fragile.
-
-## Upgrading & uninstalling
-
-### Upgrading
-
-- **pipx installs**: `pipx upgrade mcp-review-board`, then restart the
-  server (`systemctl --user restart review-board`, or Ctrl+C + relaunch).
-  The audit db is untouched — members, durable tokens and history survive
-  upgrades with zero re-configuration.
-- **clones**: `git pull`; if `requirements.txt` changed, re-run
-  `.venv/bin/python -m pip install -r requirements.txt`; restart. Note:
-  since v2.4.1 `.bat` files are checked out CRLF (`.gitattributes`) —
-  refresh an old working copy with `rm run.bat && git checkout run.bat`.
-
-### Uninstalling — order matters
-
-1. **Stop the watchers first** (the cron / Task Scheduler entries that run
-   `host-watch.sh`). A live watcher probing a dead board never stops on its
-   own — and if something else later occupies the port, it will wake members
-   against the wrong board. [`configs/uninstall-watch.sh`](configs/uninstall-watch.sh)
-   enumerates watcher entry points and cleans residue (locks, fail counters,
-   live task files under `/tmp`).
-2. **Stop the server** (`systemctl --user disable --now review-board`, or
-   Ctrl+C the foreground one).
-3. **Remove the package**: `pipx uninstall mcp-review-board`, or delete the
-   clone directory.
-4. **Decide on the data** — the audit db is the only thing left behind.
-   Keeping it means a future reinstall comes back with all members, durable
-   tokens and history intact (zero re-configuration for the whole wake
-   chain). To delete it instead: locate it the way the server does
-   (`REVIEWBOARD_DB` override wins over the XDG / `%LOCALAPPDATA%` default —
-   check your env before `rm`), **and delete the member token files in the
-   same pass** (step 5): a fresh db plus surviving durable tokens locks
-   every member out for 24h until a human runs `reset_token`.
-5. **Member-side cleanup** (skippable if you keep the db): inventory each
-   member's channel dir (`ls ~/opt/rb/` style — one machine may host
-   several members). Token files are governance credentials: keep them
-   `chmod 600` while alive, delete them on uninstall. Also remove any
-   deployed `rb.sh` thin client and task templates.
-6. **Client configs**: `claude mcp remove review-board` (or delete the
-   `.mcp.json` entry), plus the equivalent in your Trae/ZCode/DSH configs.
-
-### Running a second instance
-
-Every dimension is overridable — run a scratch board next to the live one
-with `REVIEWBOARD_PORT=18765 REVIEWBOARD_DB=/tmp/scratch.db review-board`
-(this is what `./demo.sh` does). Point clients and watchers at the right
-port (`RB_BOARD` for the thin client, `BOARD` for host-watch.sh). Each board
-has a persistent `board_id` (in the db's `meta` table, exposed by
-`/attention`); set `EXPECTED_BOARD_ID` on each watcher to keep their state
-fully isolated AND make them hard-stop if their port ever starts serving a
-different board instance (uninstall-then-port-reuse can no longer wake your
-members against the wrong board).
-
-## Environment variables
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `REVIEWBOARD_PORT` | 8765 | listen port |
-| `REVIEWBOARD_HOST` | 127.0.0.1 | listen address |
-| `REVIEWBOARD_DB` | see below | SQLite path — defaults differ by layout: clone `data/reviewboard.db`; pipx `~/.local/state/mcp-review-board/reviewboard.db` (Windows: `%LOCALAPPDATA%\mcp-review-board\reviewboard.db`) |
-| `REVIEWBOARD_THREAD_CAP` | 100 | comments per thread |
-| `REVIEWBOARD_UNACKED_REISSUE_MIN` | 10 | unacked-token reissue rate limit (minutes) |
-| `REVIEWBOARD_AUTO_ACK_REISSUE_HOURS` | 1 | auto-ack (short-lock) token reissue window, hours — explicit `ack_token` gets 24h instead (v2.3 two-tier) |
-
-## Repository layout
-
-```
-mcp-review-board/
-  server.py          # FastMCP server: 16 @mcp.tool + read-only HTML board + /attention probe
-  schema.sql         # tables (auto-created on first start)
-  requirements.txt   # fastmcp>=3.4
-  run.sh / run.bat   # start (WSL / Windows)
-  demo.sh + demo/    # 3-tier demo: replay / mock / real (+ real audit fixture)
-  docs/self-review.md# the board-reviewed-itself case, with thread ids & commits
-  configs/           # member onboarding kit: config templates + watcher shapes
-  data/              # SQLite db (WAL; gitignored)
-  test_cap.py + test_v2_stage1-8.py + test_replay_stale.py   # 10 regression suites (stage7: v2.5 stale/budget/wake faces; stage8: v2.6 id delivery watermark; replay: history acceptance)
-  DESIGN-V2.md       # sealed v2 design spec (+ appendices D/E)
-  PLAN-V2.2.md       # v2.2 plan (rev2, finalized by thread #11)
-```
-
-中文文档:[README.zh-CN.md](README.zh-CN.md)

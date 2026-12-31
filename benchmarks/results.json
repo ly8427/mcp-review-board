@@ -1,0 +1,141 @@
+{
+  "benchmark": "mcp-review-board Protocol Invariant & Convergence Benchmark",
+  "baseline_label": "unguarded-state control harness (no LLM in the loop)",
+  "commit": "97a2a0d",
+  "timestamp_utc": "2026-12-31T06:19:41Z",
+  "python": "3.13.5",
+  "os": "Linux 6.12.115+",
+  "total_scenarios": 15,
+  "unguarded_control_violations": 15,
+  "unguarded_control_violation_rate_pct": 100.0,
+  "server_enforced_violations": 0,
+  "server_enforced_violation_rate_pct": 0.0,
+  "informational_latency_ms": {
+    "note": "Informational per-call SQLite write overhead vs in-process no-op baseline (N=50 post_comment calls)",
+    "noop_p95_ms": 0.00072,
+    "server_post_comment_p50_ms": 1.189,
+    "server_post_comment_p95_ms": 1.768
+  },
+  "scenarios": [
+    {
+      "id": "S01",
+      "scenario": "Objection without flip condition",
+      "enforcement_site": "server.py:set_verdict (L1 flip gate)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "ERROR: 'object' requires a flip-condition line in the note: `flip: <what evidence would change your "
+    },
+    {
+      "id": "S02",
+      "scenario": "Objection with empty flip: line",
+      "enforcement_site": "server.py:set_verdict (L1 flip gate)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "ERROR: 'object' requires a flip-condition line in the note: `flip: <what evidence would change your "
+    },
+    {
+      "id": "S03",
+      "scenario": "Stale pass after revision bump",
+      "enforcement_site": "server.py:bump_revision (G2 verdict clear)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "server_status=open"
+    },
+    {
+      "id": "S04",
+      "scenario": "Premature manual resolve (partial quorum)",
+      "enforcement_site": "server.py:set_status (resolved gate)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "ERROR: thread #1 is quorum-gated — missing 'pass' verdicts from: ['agent_b']. Ask them to set_verdic"
+    },
+    {
+      "id": "S05",
+      "scenario": "Standing objection blocks resolution",
+      "enforcement_site": "server.py:set_status & _maybe_auto_resolve",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "server_status=open"
+    },
+    {
+      "id": "S06",
+      "scenario": "Late objection auto-reopens resolved thread",
+      "enforcement_site": "server.py:set_verdict (auto_reopen)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "server_status=open"
+    },
+    {
+      "id": "S07",
+      "scenario": "Non-quorum outsider vote rejected",
+      "enforcement_site": "server.py:set_verdict (quorum membership gate)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "ERROR: set_verdict is quorum-only; 'outsider' is not in ['agent_a', 'agent_b']"
+    },
+    {
+      "id": "S08",
+      "scenario": "Non-creator bump_revision rejected",
+      "enforcement_site": "server.py:bump_revision (creator gate)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "ERROR: bump_revision is creator-only (creator: 'creator')"
+    },
+    {
+      "id": "S09",
+      "scenario": "Silent quorum rewrite blocked when verdicts stand",
+      "enforcement_site": "server.py:set_quorum (standing-verdict gate)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "ERROR: thread #1 has standing verdicts this revision — rewriting the quorum can formally unlock the "
+    },
+    {
+      "id": "S10",
+      "scenario": "Quorum wontfix blocked without human_override",
+      "enforcement_site": "server.py:set_status (wontfix gate)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "ERROR: thread #1 is quorum-gated — wontfix is a terminal state only the human can revert. Use human_"
+    },
+    {
+      "id": "S11",
+      "scenario": "Forged/invalid governance token rejected",
+      "enforcement_site": "server.py:_require_token",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "ERROR: missing/invalid governance token — claim_token first"
+    },
+    {
+      "id": "S12",
+      "scenario": "Serialized stale-revision interleaving",
+      "enforcement_site": "server.py:bump_revision + _maybe_auto_resolve",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "server_status=open"
+    },
+    {
+      "id": "S13",
+      "scenario": "Full convergence flip triggers auto_resolve + audit",
+      "enforcement_site": "server.py:_maybe_auto_resolve",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "status=resolved, events=['verdict_free', 'bump_revision', 'verdict_free', 'verdict_free', 'auto_resolve']"
+    },
+    {
+      "id": "S14",
+      "scenario": "Append-only audit preserves flip_condition_missing",
+      "enforcement_site": "server.py:verdict_events",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "events=['flip_condition_missing', 'verdict_free']"
+    },
+    {
+      "id": "S15",
+      "scenario": "Read-only get_thread never advances cursor (C3)",
+      "enforcement_site": "server.py:get_thread (C3 read-only)",
+      "unguarded_control_violated": true,
+      "server_enforced_violated": false,
+      "detail": "server_cursor=0->0"
+    }
+  ]
+}
