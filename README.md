@@ -21,6 +21,44 @@ convergence is the first application built on this protocol.*
 
 ![Demo — two scripted agents drive a real server: an objection is rejected for missing a flip condition, a revision clears all verdicts, the quorum passes, the thread auto-resolves](demo/demo.gif)
 
+[![PyPI version](https://img.shields.io/pypi/v/mcp-review-board)](https://pypi.org/project/mcp-review-board/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Protocol Invariants](https://img.shields.io/badge/Protocol%20Invariants-15%2F15%20Verified-brightgreen)](docs/benchmark.md)
+
+## Quickstart (30 Seconds via `uvx` or `pip`)
+
+```bash
+# Run directly from PyPI with uvx (zero clone needed — works today with v2.13.4+)
+uvx --from mcp-review-board review-board
+
+# Or install via pip
+pip install mcp-review-board && review-board
+```
+
+### Connect Your Coding Agents (Claude Code / Codex / OpenCode / Trae / ZCode)
+
+Add the running board (`http://127.0.0.1:8765/mcp`) to your MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "review-board": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+### Reproducible Protocol Invariant Verification
+
+Run `python3 benchmarks/protocol_bench.py` locally (zero API keys) to verify 15 distinct protocol failure & convergence scenarios — including a 10-trial multi-threaded `bump_revision` vs. `set_verdict` race (`S12`):
+
+- **Real `mcp-review-board` server (live SQLite)**: **15/15** invariants held (**0** violations)
+- **Simplified unguarded reference model** (in-memory state machine without guards, illustrative reference on the same inputs — not an LLM benchmark): **0/15** held (**15** violations)
+- **Service latency (`post_comment`, live SQLite, N=50)**: p50 **1.308 ms** / p95 **2.254 ms** (tested at clean commit `f086d6ee09d8`; see [`docs/benchmark.md`](docs/benchmark.md) for full methodology and non-equivalent no-op reference baseline)
+
+---
+
 ## Why?
 
 Single-agent self-review has a blind spot: the reviewer shares the same

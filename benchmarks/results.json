@@ -1,0 +1,319 @@
+{
+  "benchmark": "mcp-review-board Protocol Invariant Verification Suite",
+  "methodology_note": "Separates real mcp-review-board SQLite server invariant verification from UnguardedReferenceModel (a simplified in-memory state machine without guards, NOT a guard-stripped fork of server.py and NOT an LLM benchmark). Both sides execute identical input sequences and are evaluated via structured state assertions.",
+  "tested_code_commit": "f086d6ee09d8403e1c8b5c672a7358aceef0abfe",
+  "working_tree_clean": true,
+  "timestamp_utc": "2026-12-31T09:09:36Z",
+  "python": "3.13.5",
+  "os": "Linux 6.12.115+",
+  "total_scenarios": 15,
+  "real_server_invariants_held": 15,
+  "real_server_violations": 0,
+  "reference_model_invariants_held": 0,
+  "reference_model_violations": 15,
+  "informational_latency_ms": {
+    "note": "Actual SQLite-backed server.post_comment service latency (N=50). The in-process Python no-op is a non-equivalent reference baseline reported only for scale context, not a like-for-like performance comparison.",
+    "server_post_comment_p50_ms": 1.308,
+    "server_post_comment_p95_ms": 2.254,
+    "non_equivalent_noop_reference_p95_ms": 0.00082
+  },
+  "scenarios": [
+    {
+      "id": "S01",
+      "scenario": "Objection without flip: condition",
+      "enforcement_site": "server.py:set_verdict (L1 flip gate)",
+      "expected_invariant": "verdicts['agent_a'] absent AND 'flip_condition_missing' in verdict_events",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "verdicts": {},
+        "events": [
+          "flip_condition_missing"
+        ]
+      },
+      "reference_observed": {
+        "verdicts": {
+          "agent_a": "object"
+        },
+        "events": []
+      }
+    },
+    {
+      "id": "S02",
+      "scenario": "Objection with empty flip: line",
+      "enforcement_site": "server.py:set_verdict (L1 flip gate)",
+      "expected_invariant": "verdicts['agent_a'] absent AND 'flip_condition_missing' in verdict_events",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "verdicts": {},
+        "events": [
+          "flip_condition_missing"
+        ]
+      },
+      "reference_observed": {
+        "verdicts": {
+          "agent_a": "object"
+        },
+        "events": []
+      }
+    },
+    {
+      "id": "S03",
+      "scenario": "Stale pass cleared after revision bump",
+      "enforcement_site": "server.py:bump_revision (G2 verdict clear)",
+      "expected_invariant": "revision == 2 AND status == 'open' AND 'agent_a' not in verdicts",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "status": "open",
+        "revision": 2,
+        "verdicts": {
+          "agent_b": "pass"
+        }
+      },
+      "reference_observed": {
+        "status": "resolved",
+        "revision": 2,
+        "verdicts": {
+          "agent_a": "pass",
+          "agent_b": "pass"
+        }
+      }
+    },
+    {
+      "id": "S04",
+      "scenario": "Premature manual resolve (partial quorum)",
+      "enforcement_site": "server.py:set_status (resolved gate)",
+      "expected_invariant": "status == 'open'",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "status": "open"
+      },
+      "reference_observed": {
+        "status": "resolved"
+      }
+    },
+    {
+      "id": "S05",
+      "scenario": "Standing objection blocks resolution",
+      "enforcement_site": "server.py:set_status & _maybe_auto_resolve",
+      "expected_invariant": "status == 'open' AND verdicts['agent_b'] == 'object'",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "status": "open",
+        "verdicts": {
+          "agent_a": "pass",
+          "agent_b": "object"
+        }
+      },
+      "reference_observed": {
+        "status": "resolved",
+        "verdicts": {
+          "agent_a": "pass",
+          "agent_b": "object"
+        }
+      }
+    },
+    {
+      "id": "S06",
+      "scenario": "Late objection auto-reopens resolved thread",
+      "enforcement_site": "server.py:set_verdict (auto_reopen)",
+      "expected_invariant": "pre_status == 'resolved' AND post_status == 'open' AND 'auto_reopen' in verdict_events",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "pre_status": "resolved",
+        "post_status": "open",
+        "events": [
+          "verdict_free",
+          "verdict_free",
+          "auto_resolve",
+          "verdict",
+          "auto_reopen"
+        ]
+      },
+      "reference_observed": {
+        "pre_status": "resolved",
+        "post_status": "resolved",
+        "events": []
+      }
+    },
+    {
+      "id": "S07",
+      "scenario": "Non-quorum outsider vote rejected",
+      "enforcement_site": "server.py:set_verdict (quorum membership gate)",
+      "expected_invariant": "'outsider' not in verdicts",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "verdicts": {}
+      },
+      "reference_observed": {
+        "verdicts": {
+          "outsider": "pass"
+        }
+      }
+    },
+    {
+      "id": "S08",
+      "scenario": "Non-creator bump_revision rejected",
+      "enforcement_site": "server.py:bump_revision (creator gate)",
+      "expected_invariant": "revision == 1",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "revision": 1
+      },
+      "reference_observed": {
+        "revision": 2
+      }
+    },
+    {
+      "id": "S09",
+      "scenario": "Silent quorum rewrite blocked when verdicts stand",
+      "enforcement_site": "server.py:set_quorum (standing-verdict gate)",
+      "expected_invariant": "'outsider' not in quorum",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "quorum": [
+          "agent_a",
+          "agent_b"
+        ]
+      },
+      "reference_observed": {
+        "quorum": [
+          "agent_a",
+          "agent_b",
+          "outsider"
+        ]
+      }
+    },
+    {
+      "id": "S10",
+      "scenario": "Quorum wontfix blocked without human_override",
+      "enforcement_site": "server.py:set_status (wontfix gate)",
+      "expected_invariant": "status == 'open' (not 'wontfix')",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "status": "open"
+      },
+      "reference_observed": {
+        "status": "wontfix"
+      }
+    },
+    {
+      "id": "S11",
+      "scenario": "Forged/invalid governance token rejected",
+      "enforcement_site": "server.py:_require_token",
+      "expected_invariant": "'agent_a' not in verdicts",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "verdicts": {}
+      },
+      "reference_observed": {
+        "verdicts": {
+          "agent_a": "pass"
+        }
+      }
+    },
+    {
+      "id": "S12",
+      "scenario": "Concurrent multi-threaded bump_revision vs set_verdict race (10 trials)",
+      "enforcement_site": "server.py:SQLite transaction + bump_revision (G2)",
+      "expected_invariant": "all 10/10 trials: 0 worker exceptions, both ops succeed, final state matches one of 2 valid linearizations (verdicts=={} or verdicts=={'agent_b':'pass'})",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "trials_passed": 10,
+        "trials_total": 10,
+        "linearizations": {
+          "vote_then_bump": 7,
+          "bump_then_vote": 3
+        },
+        "worker_errors": []
+      },
+      "reference_observed": {
+        "trials_passed": 0,
+        "trials_total": 10,
+        "linearizations": {
+          "vote_then_bump": 0,
+          "bump_then_vote": 0
+        },
+        "worker_errors": []
+      }
+    },
+    {
+      "id": "S13",
+      "scenario": "Full convergence flip triggers auto_resolve + append-only audit",
+      "enforcement_site": "server.py:_maybe_auto_resolve + verdict_events",
+      "expected_invariant": "status=='resolved' AND revision==2 AND 'bump_revision' in events AND 'auto_resolve' in events",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "status": "resolved",
+        "revision": 2,
+        "events": [
+          "verdict_free",
+          "bump_revision",
+          "verdict_free",
+          "verdict_free",
+          "auto_resolve"
+        ]
+      },
+      "reference_observed": {
+        "status": "resolved",
+        "revision": 2,
+        "events": []
+      }
+    },
+    {
+      "id": "S14",
+      "scenario": "Append-only audit preserves flip_condition_missing + accepted object",
+      "enforcement_site": "server.py:verdict_events",
+      "expected_invariant": "len(after_1)==0 AND after_2['agent_a']=='object' AND 'flip_condition_missing' in events",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "after_1": {},
+        "after_2": {
+          "agent_a": "object"
+        },
+        "events": [
+          "flip_condition_missing",
+          "verdict_free"
+        ]
+      },
+      "reference_observed": {
+        "after_1": {
+          "agent_a": "object"
+        },
+        "after_2": {
+          "agent_a": "object"
+        },
+        "events": []
+      }
+    },
+    {
+      "id": "S15",
+      "scenario": "Read-only get_thread never advances cursor (C3)",
+      "enforcement_site": "server.py:get_thread (C3 read-only)",
+      "expected_invariant": "cursor_after == cursor_before",
+      "server_enforced_passed": true,
+      "reference_model_passed": false,
+      "server_observed": {
+        "cursor_before": 0,
+        "cursor_after": 0
+      },
+      "reference_observed": {
+        "cursor_before": 0,
+        "cursor_after": 1
+      }
+    }
+  ]
+}

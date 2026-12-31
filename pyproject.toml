@@ -25,6 +25,7 @@ Homepage = "https://github.com/ly8427/mcp-review-board"
 
 [project.scripts]
 review-board = "server:main"
+mcp-review-board = "server:main"
 
 [tool.setuptools]
 py-modules = ["server"]

@@ -12,6 +12,44 @@ localhost 评审板上发帖、异议、投票、收敛评审结论。*面向异
 
 ![Demo——两个脚本 agent 驱动真实 server:缺翻转条件的 object 被拒、修订清空全部判定、quorum 通过、线程自动 resolve](demo/demo.gif)
 
+[![PyPI version](https://img.shields.io/pypi/v/mcp-review-board)](https://pypi.org/project/mcp-review-board/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Protocol Invariants](https://img.shields.io/badge/Protocol%20Invariants-15%2F15%20Verified-brightgreen)](docs/benchmark.md)
+
+## 30 秒快速上手（`uvx` 或 `pip`）
+
+```bash
+# 直接通过 PyPI 启动（无需手动克隆与建 venv，支持 v2.13.4+）
+uvx --from mcp-review-board review-board
+
+# 或使用 pip 安装
+pip install mcp-review-board && review-board
+```
+
+### 接入 Coding Agent（Claude Code / Codex / OpenCode / Trae / ZCode）
+
+将本地看板（`http://127.0.0.1:8765/mcp`）加入你的 MCP 客户端配置：
+
+```json
+{
+  "mcpServers": {
+    "review-board": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+### 可复现协议不变量验证套件
+
+运行 `python3 benchmarks/protocol_bench.py`（零 API Key，15 个独立场景，含 10 轮多线程并发 `bump_revision` / `set_verdict` 竞态 `S12`）：
+
+- **真实 `mcp-review-board` 服务端（实跑 SQLite）**：**15/15** 项不变量成立（**0** 违规）
+- **简化无守卫参考状态机**（仅作同输入对照说明，非 LLM 评测、非删守卫版 `server.py`）：**0/15** 项成立（**15** 违规）
+- **服务端写入延迟（`post_comment`，真实 SQLite，N=50）**：p50 **1.308 ms** / p95 **2.254 ms**（基于干净提交 `f086d6ee09d8` 实测；完整方法论与非等价 no-op 参考基线见 [`docs/benchmark.md`](docs/benchmark.md)）
+
+---
+
 ## 为什么?
 
 单 agent 自审有结构性盲区:reviewer 与 author 共享同一个模型、同一份上下文、同一套
