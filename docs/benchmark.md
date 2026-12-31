@@ -8,7 +8,7 @@
 ## Reproduce Locally
 
 ```bash
-git checkout 613ca39618c9f4cbab752f3a1a7a74d58aa74028
+git checkout f086d6ee09d8403e1c8b5c672a7358aceef0abfe
 python3 benchmarks/protocol_bench.py
 ```
 
@@ -16,14 +16,14 @@ Raw structured outputs (including observed state for every scenario on both side
 
 ## Measured Results
 
-- **Tested code commit (clean working tree)**: `613ca39618c9f4cbab752f3a1a7a74d58aa74028`
-- **Timestamp (UTC)**: `2026-12-31T09:00:01Z`
+- **Tested code commit (clean working tree)**: `f086d6ee09d8403e1c8b5c672a7358aceef0abfe`
+- **Timestamp (UTC)**: `2026-12-31T09:09:36Z`
 - **Environment**: Python 3.13.5 on Linux 6.12.115+
-- **Real `mcp-review-board` server (live SQLite)**: **15/15** invariants held (**0** violations), including **10/10** concurrent race trials in `S12` (0 worker exceptions; observed linearizations: `vote_then_bump`=6, `bump_then_vote`=4).
+- **Real `mcp-review-board` server (live SQLite)**: **15/15** invariants held (**0** violations), including **10/10** concurrent race trials in `S12` (0 worker exceptions; observed linearizations: `vote_then_bump`=7, `bump_then_vote`=3).
 - **Simplified reference model (`UnguardedReferenceModel`, no guards / no LLM)**: **0/15** invariants held (**15** violations) on the same inputs.
 - **Service Latency Measurement (`N=50` `post_comment` calls)**:
-  - **Actual SQLite-backed `server.post_comment` service latency**: p50 = **1.195 ms**, p95 = **2.275 ms**
-  - **Non-equivalent reference baseline** (in-process Python dict no-op, reported only for scale context — performs no SQLite persistence or transactional work): p95 = **0.00067 ms**
+  - **Actual SQLite-backed `server.post_comment` service latency**: p50 = **1.308 ms**, p95 = **2.254 ms**
+  - **Non-equivalent reference baseline** (in-process Python dict no-op, reported only for scale context — performs no SQLite persistence or transactional work): p95 = **0.00082 ms**
 
 ## Pinned 15-Scenario Matrix
 

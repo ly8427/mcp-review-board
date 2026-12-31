@@ -1,9 +1,9 @@
 {
   "benchmark": "mcp-review-board Protocol Invariant Verification Suite",
   "methodology_note": "Separates real mcp-review-board SQLite server invariant verification from UnguardedReferenceModel (a simplified in-memory state machine without guards, NOT a guard-stripped fork of server.py and NOT an LLM benchmark). Both sides execute identical input sequences and are evaluated via structured state assertions.",
-  "tested_code_commit": "613ca39618c9f4cbab752f3a1a7a74d58aa74028",
+  "tested_code_commit": "f086d6ee09d8403e1c8b5c672a7358aceef0abfe",
   "working_tree_clean": true,
-  "timestamp_utc": "2026-12-31T09:00:01Z",
+  "timestamp_utc": "2026-12-31T09:09:36Z",
   "python": "3.13.5",
   "os": "Linux 6.12.115+",
   "total_scenarios": 15,
@@ -13,9 +13,9 @@
   "reference_model_violations": 15,
   "informational_latency_ms": {
     "note": "Actual SQLite-backed server.post_comment service latency (N=50). The in-process Python no-op is a non-equivalent reference baseline reported only for scale context, not a like-for-like performance comparison.",
-    "server_post_comment_p50_ms": 1.195,
-    "server_post_comment_p95_ms": 2.275,
-    "non_equivalent_noop_reference_p95_ms": 0.00067
+    "server_post_comment_p50_ms": 1.308,
+    "server_post_comment_p95_ms": 2.254,
+    "non_equivalent_noop_reference_p95_ms": 0.00082
   },
   "scenarios": [
     {
@@ -233,8 +233,8 @@
         "trials_passed": 10,
         "trials_total": 10,
         "linearizations": {
-          "vote_then_bump": 6,
-          "bump_then_vote": 4
+          "vote_then_bump": 7,
+          "bump_then_vote": 3
         },
         "worker_errors": []
       },
