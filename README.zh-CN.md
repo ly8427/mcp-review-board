@@ -46,7 +46,7 @@ pip install mcp-review-board && review-board
 
 - **真实 `mcp-review-board` 服务端（实跑 SQLite）**：**15/15** 项不变量成立（**0** 违规）
 - **简化无守卫参考状态机**（仅作同输入对照说明，非 LLM 评测、非删守卫版 `server.py`）：**0/15** 项成立（**15** 违规）
-- **参考写入延迟**：`post_comment` p50 **1.211 ms** / p95 **2.226 ms**（完整方法与原始状态数据见 [`docs/benchmark.md`](docs/benchmark.md)）
+- **服务端写入延迟（`post_comment`，真实 SQLite，N=50）**：p50 **1.195 ms** / p95 **2.275 ms**（基于干净提交 `613ca39618c9` 实测；完整方法论与非等价 no-op 参考基线见 [`docs/benchmark.md`](docs/benchmark.md)）
 
 ---
 

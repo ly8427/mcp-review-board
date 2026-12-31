@@ -55,7 +55,7 @@ Run `python3 benchmarks/protocol_bench.py` locally (zero API keys) to verify 15 
 
 - **Real `mcp-review-board` server (live SQLite)**: **15/15** invariants held (**0** violations)
 - **Simplified unguarded reference model** (in-memory state machine without guards, illustrative reference on the same inputs — not an LLM benchmark): **0/15** held (**15** violations)
-- **Informational SQLite write overhead**: `post_comment` p50 **1.211 ms** / p95 **2.226 ms** (full methodology & raw state matrix in [`docs/benchmark.md`](docs/benchmark.md))
+- **Service latency (`post_comment`, live SQLite, N=50)**: p50 **1.195 ms** / p95 **2.275 ms** (tested at clean commit `613ca39618c9`; see [`docs/benchmark.md`](docs/benchmark.md) for full methodology and non-equivalent no-op reference baseline)
 
 ---
 

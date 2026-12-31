@@ -1,8 +1,9 @@
 {
   "benchmark": "mcp-review-board Protocol Invariant Verification Suite",
   "methodology_note": "Separates real mcp-review-board SQLite server invariant verification from UnguardedReferenceModel (a simplified in-memory state machine without guards, NOT a guard-stripped fork of server.py and NOT an LLM benchmark). Both sides execute identical input sequences and are evaluated via structured state assertions.",
-  "commit": "155037d",
-  "timestamp_utc": "2026-12-31T08:47:21Z",
+  "tested_code_commit": "613ca39618c9f4cbab752f3a1a7a74d58aa74028",
+  "working_tree_clean": true,
+  "timestamp_utc": "2026-12-31T09:00:01Z",
   "python": "3.13.5",
   "os": "Linux 6.12.115+",
   "total_scenarios": 15,
@@ -11,10 +12,10 @@
   "reference_model_invariants_held": 0,
   "reference_model_violations": 15,
   "informational_latency_ms": {
-    "note": "Informational per-call SQLite write overhead vs in-process no-op baseline (N=50 post_comment calls)",
-    "noop_p95_ms": 0.00061,
-    "server_post_comment_p50_ms": 1.214,
-    "server_post_comment_p95_ms": 2.022
+    "note": "Actual SQLite-backed server.post_comment service latency (N=50). The in-process Python no-op is a non-equivalent reference baseline reported only for scale context, not a like-for-like performance comparison.",
+    "server_post_comment_p50_ms": 1.195,
+    "server_post_comment_p95_ms": 2.275,
+    "non_equivalent_noop_reference_p95_ms": 0.00067
   },
   "scenarios": [
     {
@@ -225,16 +226,26 @@
       "id": "S12",
       "scenario": "Concurrent multi-threaded bump_revision vs set_verdict race (10 trials)",
       "enforcement_site": "server.py:SQLite transaction + bump_revision (G2)",
-      "expected_invariant": "all 10/10 trials end at revision==2, status=='open', stale pass absent",
+      "expected_invariant": "all 10/10 trials: 0 worker exceptions, both ops succeed, final state matches one of 2 valid linearizations (verdicts=={} or verdicts=={'agent_b':'pass'})",
       "server_enforced_passed": true,
       "reference_model_passed": false,
       "server_observed": {
         "trials_passed": 10,
-        "trials_total": 10
+        "trials_total": 10,
+        "linearizations": {
+          "vote_then_bump": 6,
+          "bump_then_vote": 4
+        },
+        "worker_errors": []
       },
       "reference_observed": {
         "trials_passed": 0,
-        "trials_total": 10
+        "trials_total": 10,
+        "linearizations": {
+          "vote_then_bump": 0,
+          "bump_then_vote": 0
+        },
+        "worker_errors": []
       }
     },
     {
